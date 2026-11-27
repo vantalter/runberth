@@ -28,6 +28,8 @@ mod plan;
 #[cfg(feature = "tray")]
 mod runs;
 #[cfg(feature = "tray")]
+mod terminal;
+#[cfg(feature = "tray")]
 mod tray;
 #[cfg(feature = "tray")]
 mod updates;

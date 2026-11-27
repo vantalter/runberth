@@ -327,6 +327,10 @@ fn now() -> i64 {
 pub struct Handle(u64);
 
 impl Handle {
+    pub fn id(&self) -> u64 {
+        self.0
+    }
+
     pub fn step(&self, step: &str) {
         if let Ok(mut activities) = ACTIVITIES.lock() {
             activities.step(self.0, step);

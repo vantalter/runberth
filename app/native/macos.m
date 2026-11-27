@@ -1668,7 +1668,7 @@ static NSString *const CommandLinePath = @"/usr/local/bin/runberth";
                       symbol:@"clock"
                        color:NSColor.secondaryLabelColor
                     activity:mutation];
-    } else if ([latest[@"key"] isEqualToString:@"test"]) {
+    } else if ([latest[@"key"] isEqualToString:@"test"] && [latest[@"test_current"] boolValue]) {
         BOOL ok = [latest[@"ok"] boolValue], notice = [latest[@"notice"] boolValue];
         [self showServerLine:latest[@"result"] ?: @""
                       symbol:notice ? @"info.circle.fill" : ok ? @"checkmark.circle.fill" : @"xmark.circle.fill"

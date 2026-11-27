@@ -57,9 +57,8 @@ static INSTALLED: AtomicI32 = AtomicI32::new(-1);
 /// The server's state as Settings' Server tab last heard it, sent again
 /// only when it changes.
 static SERVER_STATE: Mutex<Option<serde_json::Value>> = Mutex::new(None);
-/// An install handed to Terminal, because sudo asked for a password: it
-/// ends once the server has Runberth.
-static INSTALLING_IN_TERMINAL: Mutex<Option<(activity::Handle, Change)>> = Mutex::new(None);
+/// The exact server tested by the latest connection test.
+static TESTED_SERVER: Mutex<Option<(u64, config::Server)>> = Mutex::new(None);
 
 /// What `runberth install` or `update` does to the server, in the words its
 /// activity and notification use.
@@ -96,15 +95,6 @@ impl Change {
         match self {
             Self::Install => "Couldn't install Runberth",
             Self::Update => "Couldn't update Runberth",
-        }
-    }
-
-    /// Whether the server shows that a change made in Terminal is done:
-    /// it has Runberth, and after an update, this app's version.
-    fn done_on(self, status: &server::Status) -> bool {
-        match self {
-            Self::Install => true,
-            Self::Update => status.version == env!("CARGO_PKG_VERSION"),
         }
     }
 }
@@ -271,9 +261,9 @@ pub unsafe extern "C" fn runberth_app_event(kind: *const c_char, value: *const c
             };
             in_background(move || match read_plan() {
                 // The plan leads to a question, not a result.
-                Ok((server, plan)) => {
+                Ok((config, plan)) => {
                     activity.dismiss();
-                    show_plan(&server, &plan, false);
+                    show_plan(config.server().expect("validated server"), &plan, false);
                 }
                 Err(error) => activity.finish(false, &format!("Couldn't read the cleanup plan: {error}")),
             });
@@ -287,14 +277,14 @@ pub unsafe extern "C" fn runberth_app_event(kind: *const c_char, value: *const c
                 // what the server would remove, from the same server.
                 let confirmed = PREVIEWED.lock().ok().and_then(|mut previewed| previewed.take());
                 match (read_plan(), confirmed) {
-                    (Ok((server, plan)), Some((was, resources)))
-                        if server == was && plan::resources(&plan) == resources =>
+                    (Ok((config, plan)), Some((was, resources)))
+                        if cleanup_matches(&config, &plan, &was, &resources) =>
                     {
-                        cleanup_server(activity);
+                        cleanup_server(activity, &config);
                     }
-                    (Ok((server, plan)), _) => {
+                    (Ok((config, plan)), _) => {
                         activity.dismiss();
-                        show_plan(&server, &plan, true);
+                        show_plan(config.server().expect("validated server"), &plan, true);
                     }
                     (Err(error), _) => {
                         activity.finish(false, &format!("Couldn't check the cleanup plan again: {error}"));
@@ -370,11 +360,16 @@ const TAIL: usize = 300;
 
 fn activity_lines() -> Vec<serde_json::Value> {
     let now = runs::now();
+    let current = config::load(&config::settings_path())
+        .ok()
+        .and_then(|c| c.server().cloned());
+    let tested = TESTED_SERVER.lock().ok().and_then(|tested| tested.clone());
     activity::current()
         .iter()
         .map(|activity| {
             json!({
                 "id": activity.id,
+                "test_current": test_matches(activity.id, tested.as_ref(), current.as_ref()),
                 "key": activity.key,
                 "running": activity.running(),
                 "ok": activity.ok,
@@ -560,8 +555,17 @@ fn each_line(output: impl std::io::Read, mut line: impl FnMut(&str)) {
 /// line it prints to `line` as it arrives, for work that takes minutes.
 fn stream_on_server(remote: &[&str], token: bool, mut line: impl FnMut(&str)) -> Result<(), String> {
     let config = config::load(&config::settings_path())?;
+    stream_with_config(&config, remote, token, &mut line)
+}
+
+fn stream_with_config(
+    config: &config::Config,
+    remote: &[&str],
+    token: bool,
+    mut line: impl FnMut(&str),
+) -> Result<(), String> {
     let server = config.server().ok_or("No server set")?;
-    let token = if token { Some(token::read(&config)?) } else { None };
+    let token = if token { Some(token::read(config)?) } else { None };
     let mut child = server::command(server, remote, false)?
         .stdin(if token.is_some() {
             Stdio::piped()
@@ -605,8 +609,12 @@ fn stream_on_server(remote: &[&str], token: bool, mut line: impl FnMut(&str)) ->
 /// output. With `token`, the app's GitHub token is passed on stdin.
 fn run_on_server(remote: &[&str], token: bool) -> Result<Vec<u8>, String> {
     let config = config::load(&config::settings_path())?;
+    run_with_config(&config, remote, token)
+}
+
+fn run_with_config(config: &config::Config, remote: &[&str], token: bool) -> Result<Vec<u8>, String> {
     let server = config.server().ok_or("No server set")?;
-    let token = if token { Some(token::read(&config)?) } else { None };
+    let token = if token { Some(token::read(config)?) } else { None };
     let mut child = server::command(server, remote, false)?
         .stdin(if token.is_some() {
             Stdio::piped()
@@ -632,64 +640,6 @@ fn run_on_server(remote: &[&str], token: bool) -> Result<Vec<u8>, String> {
             output.status.code(),
             &String::from_utf8_lossy(&output.stderr),
         ))
-    }
-}
-
-/// Runs `runberth COMMAND` in a terminal window, where sudo can ask for a
-/// password and the output stays readable.
-/// Runs `runberth ARGS...` in a terminal window, where sudo can ask for a
-/// password and the output stays readable.
-fn run_in_terminal<S: AsRef<str>>(args: &[S]) {
-    let quote = |value: &str| format!("'{}'", value.replace('\'', "'\\''"));
-    let Ok(executable) = std::env::current_exe() else {
-        return;
-    };
-    let shown: Vec<&str> = args.iter().map(AsRef::as_ref).collect();
-    let quoted: Vec<String> = shown.iter().map(|arg| quote(arg)).collect();
-    let command = shown.first().copied().unwrap_or("runberth");
-    let line = format!(
-        "{} {}; echo; echo 'Press Return to close this window.'; read _",
-        quote(&executable.display().to_string()),
-        quoted.join(" ")
-    );
-    if cfg!(target_os = "macos") {
-        // Terminal runs a .command file it is asked to open.
-        let script = config::cache_dir().join(format!("runberth-{command}.command"));
-        let written = std::fs::create_dir_all(config::cache_dir())
-            .and_then(|()| std::fs::write(&script, format!("#!/bin/sh\n{line}\n")))
-            .and_then(|()| {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700))
-            });
-        match written {
-            Ok(()) => {
-                let _ = Command::new("open").args(["-a", "Terminal"]).arg(&script).spawn();
-            }
-            Err(error) => eprintln!("runberth-app: cannot write {}: {error}", script.display()),
-        }
-        return;
-    }
-    let terminals: [(&str, &[&str]); 5] = [
-        ("x-terminal-emulator", &["-e"]),
-        ("gnome-terminal", &["--"]),
-        ("konsole", &["-e"]),
-        ("xfce4-terminal", &["-x"]),
-        ("xterm", &["-e"]),
-    ];
-    let opened = terminals.iter().any(|(terminal, flag)| {
-        Command::new(terminal)
-            .args(*flag)
-            .args(["sh", "-c", &line])
-            .spawn()
-            .is_ok()
-    });
-    if !opened {
-        announce(
-            News::Problem,
-            "No terminal found",
-            &format!("Run `runberth {}` in a terminal", shown.join(" ")),
-            "",
-        );
     }
 }
 
@@ -815,13 +765,20 @@ fn server_state(result: Option<&Result<server::Status, server::Fault>>) -> serde
 
 /// The server's cleanup plan, read without changing anything, and the
 /// server it came from.
-fn read_plan() -> Result<(config::Server, String), String> {
-    let server = config::load(&config::settings_path())?
-        .server()
-        .cloned()
-        .ok_or("Enter the server's host first")?;
-    let plan = run_on_server(&["cleanup"], false)?;
-    Ok((server, String::from_utf8_lossy(&plan).trim_end().to_owned()))
+fn read_plan() -> Result<(config::Config, String), String> {
+    let config = config::load(&config::settings_path())?;
+    config.server().ok_or("Enter the server's host first")?;
+    let plan = run_with_config(&config, &["cleanup"], false)?;
+    Ok((config, String::from_utf8_lossy(&plan).trim_end().to_owned()))
+}
+
+fn cleanup_matches(
+    config: &config::Config,
+    plan: &str,
+    server: &config::Server,
+    resources: &[String],
+) -> bool {
+    config.server() == Some(server) && plan::resources(plan) == resources
 }
 
 /// Asks to confirm a cleanup plan, grouped, with the server's own text;
@@ -844,14 +801,17 @@ fn show_plan(server: &config::Server, plan: &str, changed: bool) {
     );
 }
 
-fn cleanup_server(activity: activity::Handle) {
-    let result = stream_on_server(&["cleanup", "--execute", "--github-token-stdin"], true, |line| {
-        activity.step(line);
-    });
+fn cleanup_server(activity: activity::Handle, config: &config::Config) {
+    let result = stream_with_config(
+        config,
+        &["cleanup", "--execute", "--github-token-stdin"],
+        true,
+        |line| {
+            activity.step(line);
+        },
+    );
     if result.is_ok() {
-        let server = config::load(&config::settings_path())
-            .ok()
-            .and_then(|config| config.server().cloned());
+        let server = config.server().cloned();
         if let Ok(mut removed) = REMOVED.lock() {
             *removed = server;
         }
@@ -867,8 +827,7 @@ fn cleanup_server(activity: activity::Handle) {
 
 /// Runs `runberth install` without a terminal, as an activity with its
 /// steps. When sudo on the server asks for a password, which needs a
-/// terminal, it hands the install to Terminal, and the activity ends once
-/// the server has Runberth.
+/// terminal, it hands the install to Terminal and observes its exit status.
 fn install_in_app(args: &[String]) {
     let change = Change::of(args);
     // One key for both: an install and an update never run at once.
@@ -879,10 +838,8 @@ fn install_in_app(args: &[String]) {
     match result {
         Err(output) if needs_password(&output) => {
             activity.step("sudo asks for the server's password: continue in Terminal");
-            if let Ok(mut pending) = INSTALLING_IN_TERMINAL.lock() {
-                *pending = Some((activity, change));
-            }
-            run_in_terminal(args);
+            let result = crate::terminal::run(args);
+            finish_install(activity, change, result);
         }
         result => finish_install(activity, change, result.map_err(|output| last_line(&output))),
     }
@@ -975,6 +932,7 @@ fn change_settings(form: &str) {
         if let Ok(config) = config::load(&path) {
             set_update_checks(config.check_updates);
         }
+        activities_to_settings();
         wake(Wake::Refresh);
     }
 }
@@ -1042,6 +1000,9 @@ fn test_connection() {
             }
             Ok(Some(server)) => server,
         };
+        if let Ok(mut tested) = TESTED_SERVER.lock() {
+            *tested = Some((activity.id(), server.clone()));
+        }
         match server::check(&server) {
             Ok(status) => {
                 let repos = status.runners.as_ref().map_or(0, Vec::len);
@@ -1074,7 +1035,13 @@ fn set_update_checks(enabled: bool) {
     }
 }
 
+fn test_matches(id: u64, tested: Option<&(u64, config::Server)>, current: Option<&config::Server>) -> bool {
+    tested.is_some_and(|(test_id, server)| *test_id == id && current == Some(server))
+}
+
 fn publish(view: &View) {
+    // Also expires native results when idle and invalidates tests after external settings edits.
+    activities_to_settings();
     let (menu, actions) = menu::build(view);
     if let Ok(mut current) = ACTIONS.lock() {
         *current = Some(actions);
@@ -1189,19 +1156,6 @@ impl Poller {
             .unwrap_or(false);
         if changed {
             native::settings_status(&json!({"server_state": state}).to_string());
-        }
-        // A change handed to Terminal ends once the server shows it.
-        if let Some(Ok(status)) = &result {
-            let finished = INSTALLING_IN_TERMINAL.lock().ok().and_then(|mut pending| {
-                if pending.as_ref().is_some_and(|(_, change)| change.done_on(status)) {
-                    pending.take()
-                } else {
-                    None
-                }
-            });
-            if let Some((activity, change)) = finished {
-                finish_install(activity, change, Ok(()));
-            }
         }
         let removed = REMOVED.lock().is_ok_and(|mut removed| {
             // Answering again, as after a new install, or another server.
@@ -1481,6 +1435,42 @@ mod tests {
     }
 
     #[test]
+    fn cleanup_confirmation_requires_the_same_server_and_resources() {
+        let mut config = config::Config::parse(r#"{"server":{"host":"first"}}"#).unwrap();
+        let confirmed = config.server().unwrap().clone();
+        let plan = "Runberth server cleanup plan:\n  swap: /swapfile\n";
+        let resources = vec!["swap: /swapfile".to_owned()];
+        assert!(cleanup_matches(&config, plan, &confirmed, &resources));
+        assert!(!cleanup_matches(
+            &config,
+            "swap: /another",
+            &confirmed,
+            &resources
+        ));
+        config.server.as_mut().unwrap().host = "second".into();
+        assert!(!cleanup_matches(&config, plan, &confirmed, &resources));
+        config.server = Some(confirmed.clone());
+        config.server.as_mut().unwrap().port = 2222;
+        assert!(!cleanup_matches(&config, plan, &confirmed, &resources));
+    }
+
+    #[test]
+    fn connection_results_only_describe_the_exact_server_tested() {
+        let first = server("first");
+        let test = (7, first.clone());
+        assert!(test_matches(7, Some(&test), Some(&first)));
+        assert!(!test_matches(8, Some(&test), Some(&first)));
+        assert!(!test_matches(7, Some(&test), Some(&server("second"))));
+        assert!(!test_matches(7, Some(&test), None));
+        let mut changed = first.clone();
+        changed.port = 2222;
+        assert!(!test_matches(7, Some(&test), Some(&changed)));
+        changed = first;
+        changed.key = Some("another-key".into());
+        assert!(!test_matches(7, Some(&test), Some(&changed)));
+    }
+
+    #[test]
     fn settings_hear_each_server_state_with_its_details() {
         let status =
             server::Status::parse(r#"{"format": 1, "version": "0.2.5", "mode": "on-demand"}"#).unwrap();
@@ -1577,7 +1567,7 @@ mod install_tests {
     }
 
     #[test]
-    fn an_update_reads_as_one_and_ends_on_this_version() {
+    fn an_update_reads_as_one() {
         let update = Change::of(&["update".to_owned()]);
         assert_eq!(update, Change::Update);
         assert_eq!(update.title(), "Updating Runberth on the server");
@@ -1585,15 +1575,6 @@ mod install_tests {
             Change::of(&["install".to_owned(), "--swap".to_owned()]),
             Change::Install
         );
-        let status = |version: &str| {
-            server::Status::parse(&format!(
-                r#"{{"format": 1, "version": "{version}", "mode": "on-demand"}}"#
-            ))
-            .unwrap()
-        };
-        assert!(!update.done_on(&status("0.0.1")));
-        assert!(update.done_on(&status(env!("CARGO_PKG_VERSION"))));
-        assert!(Change::Install.done_on(&status("0.0.1")));
     }
 
     #[test]
