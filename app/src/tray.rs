@@ -21,6 +21,11 @@ use serde_json::json;
 
 enum Wake {
     Refresh,
+    SyncFinished {
+        repo: String,
+        sha: String,
+        ok: bool,
+    },
     /// The menu is opening: refresh unless the last refresh is recent.
     MenuOpened,
     CheckUpdates,
@@ -478,7 +483,7 @@ fn needs_sync(applied: &str, current: &str, tried: Option<&String>) -> bool {
 
 /// Applies a repository's changed manifest on the server, then says what
 /// changed: the server's "Installed for…", "Removed…", and "Kept…" lines.
-fn start_sync(repo: String, config: config::Config) {
+fn start_sync(repo: String, sha: String, config: config::Config) -> bool {
     let name = runs::short(&repo).to_owned();
     let Some(activity) = activity::begin_for(
         &format!("repo:{repo}"),
@@ -486,7 +491,7 @@ fn start_sync(repo: String, config: config::Config) {
         Some(&repo),
         "Syncing",
     ) else {
-        return;
+        return false;
     };
     if let Some(server) = config.server() {
         activity.set_target(server);
@@ -510,8 +515,15 @@ fn start_sync(repo: String, config: config::Config) {
         );
         let first = body.lines().next().unwrap_or_default();
         activity.finish(ok, &format!("{title}: {first}"));
-        wake(Wake::Refresh);
+        wake(Wake::SyncFinished { repo, sha, ok });
     });
+    true
+}
+
+fn finish_sync_attempt(synced: &mut HashMap<String, String>, repo: &str, sha: &str, ok: bool) {
+    if !ok && synced.get(repo).is_some_and(|recorded| recorded == sha) {
+        synced.remove(repo);
+    }
 }
 
 /// The lines of `runberth sync` that say what changed.
@@ -760,11 +772,7 @@ fn report_unfinished() {
     } else {
         unfinished.target.clone()
     };
-    let kind = if unfinished.key == "cleanup" || unfinished.title.starts_with("Removing Runberth") {
-        "cleanup"
-    } else {
-        "install"
-    };
+    let kind = unfinished_kind(&unfinished);
     let identity = if unfinished.target_identity.is_empty() {
         config::load(&config::settings_path())
             .ok()
@@ -778,9 +786,9 @@ fn report_unfinished() {
     } else {
         unfinished.target_identity.clone()
     };
-    activity::mark_uncertain(kind, &identity, &target);
+    activity::mark_uncertain(&kind, &identity, &target);
     let result = format!(
-        "{} was interrupted: Runberth quit before it ended. Test Connection shows {target}'s state; check it before trying again",
+        "{} was interrupted: Runberth quit before it ended. Check {target}'s state before trying again",
         unfinished.title
     );
     announce(
@@ -790,6 +798,25 @@ fn report_unfinished() {
         "",
     );
     activity::record("interrupted", &unfinished.title, false, &result);
+}
+
+fn unfinished_kind(unfinished: &activity::Unfinished) -> String {
+    if unfinished.key == "cleanup" || unfinished.title.starts_with("Removing Runberth") {
+        "cleanup".to_owned()
+    } else if let Some(repo) = unfinished.key.strip_prefix("repo:") {
+        let verb = match unfinished.verb.as_str() {
+            "Connecting" => "connect",
+            "Disconnecting" => "disconnect",
+            "Syncing" => "sync",
+            _ if unfinished.title.starts_with("Connecting ") => "connect",
+            _ if unfinished.title.starts_with("Disconnecting ") => "disconnect",
+            _ if unfinished.title.starts_with("Syncing ") => "sync",
+            _ => "unknown",
+        };
+        format!("repo:{verb}:{repo}")
+    } else {
+        "install".to_owned()
+    }
 }
 
 /// What Settings' Server tab says about the server: {"state": "installed",
@@ -1119,16 +1146,19 @@ fn test_connection() {
         return;
     };
     in_background(move || {
-        let server = config::load(&config::settings_path()).map(|config| config.server().cloned());
-        let server = match server {
+        let config = config::load(&config::settings_path());
+        let config = match config {
             Err(error) => return activity.finish(false, &format!("Couldn't test the connection: {error}")),
-            Ok(None) => {
+            Ok(config) => config,
+        };
+        let server = match config.server().cloned() {
+            None => {
                 return activity.finish(
                     false,
                     "Couldn't test the connection: enter the server's host first",
                 );
             }
-            Ok(Some(server)) => server,
+            Some(server) => server,
         };
         if let Ok(mut tested) = TESTED_SERVER.lock() {
             *tested = Some((activity.id(), server.clone()));
@@ -1136,6 +1166,21 @@ fn test_connection() {
         match server::check(&server) {
             Ok(status) => {
                 activity::clear_uncertain("install", &server.identity());
+                if let Some(kind) = activity::uncertain_kind(&server.identity()) {
+                    if kind.starts_with("repo:") {
+                        match check_repository_recovery(&config, &status, &kind) {
+                            Ok(state) => {
+                                activity::clear_uncertain(&kind, &server.identity());
+                                return activity.finish(true, &format!("Connected; {state}"));
+                            }
+                            Err(error) => {
+                                return activity.finish(false, &format!(
+                                    "Connected, but the interrupted repository change still needs review: {error}"
+                                ));
+                            }
+                        }
+                    }
+                }
                 let repos = status.runners.as_ref().map_or(0, Vec::len);
                 let noun = if repos == 1 { "repository" } else { "repositories" };
                 activity.finish(
@@ -1157,6 +1202,59 @@ fn test_connection() {
             }
         }
     });
+}
+
+fn check_repository_recovery(
+    config: &config::Config,
+    status: &server::Status,
+    kind: &str,
+) -> Result<String, String> {
+    let (verb, repo) = kind
+        .strip_prefix("repo:")
+        .and_then(|rest| rest.split_once(':'))
+        .ok_or("Unknown interrupted repository operation")?;
+    let runners = status
+        .runners
+        .as_ref()
+        .ok_or("The server cannot list its runners")?;
+    let local = runners.iter().find(|runner| runner.repo == repo);
+    let github = github::GitHub::new(token::read(config)?);
+    match verb {
+        "connect" | "disconnect" => {
+            let remote = github.runner_exists(repo)?;
+            if local.is_some() != remote {
+                return Err(format!(
+                    "{repo}: local runner {}, GitHub registration {}; inspect both before retrying",
+                    if local.is_some() { "present" } else { "absent" },
+                    if remote { "present" } else { "absent" }
+                ));
+            }
+            Ok(format!(
+                "{repo}: local runner {}, GitHub registration {}. State agrees; review before retrying",
+                if local.is_some() { "present" } else { "absent" },
+                if remote { "present" } else { "absent" }
+            ))
+        }
+        "sync" => {
+            let local = local.ok_or("The repository is no longer connected on the server")?;
+            let github_sha = github
+                .manifest_sha(repo)?
+                .ok_or("The repository's Runberth manifest is missing on GitHub")?;
+            let applied = local
+                .manifest_sha
+                .as_deref()
+                .ok_or("The server cannot report the applied manifest")?;
+            if applied != github_sha {
+                return Err(format!(
+                    "{repo}: server manifest {applied}, GitHub manifest {github_sha}; inspect the incomplete sync before retrying"
+                ));
+            }
+            Ok(format!(
+                "{repo}: server and GitHub agree on manifest {applied}. Review before retrying"
+            ))
+        }
+        _ => Err("Unknown interrupted repository operation".into()),
+    }
 }
 
 /// Sparkle keeps its own schedule in the macOS app; the release check
@@ -1224,7 +1322,7 @@ impl Poller {
     fn sync_changed_manifests(
         &mut self,
         github: &github::GitHub,
-        status: Option<&server::Status>,
+        status: &server::Status,
         config: &config::Config,
     ) {
         if self
@@ -1234,7 +1332,7 @@ impl Poller {
             return;
         }
         self.manifests_checked = Some(Instant::now());
-        let runners = status.and_then(|status| status.runners.as_ref());
+        let runners = status.runners.as_ref();
         for runner in runners.into_iter().flatten() {
             // Older servers do not record it.
             let Some(applied) = &runner.manifest_sha else {
@@ -1247,9 +1345,9 @@ impl Poller {
             // refresh rather than being refused and not tried again.
             if needs_sync(applied, &current, self.synced.get(&runner.repo))
                 && activity::change_running().is_none()
+                && start_sync(runner.repo.clone(), current.clone(), config.clone())
             {
                 self.synced.insert(runner.repo.clone(), current);
-                start_sync(runner.repo.clone(), config.clone());
             }
         }
     }
@@ -1363,8 +1461,8 @@ impl Poller {
         }
         let names: Vec<String> = repos.iter().map(|repo| repo.repo.clone()).collect();
         self.tracker.retain(&names);
-        if let Some(github) = &github {
-            self.sync_changed_manifests(github, last_status.as_ref(), &config);
+        if let (Some(github), Some(Ok(status))) = (&github, &result) {
+            self.sync_changed_manifests(github, status, &config);
         }
         let rejected = repos
             .iter()
@@ -1463,6 +1561,10 @@ fn poll(receiver: Receiver<Wake>) {
                     activities_to_settings();
                 }
                 Ok(Wake::Refresh) | Err(RecvTimeoutError::Timeout) => break,
+                Ok(Wake::SyncFinished { repo, sha, ok }) => {
+                    finish_sync_attempt(&mut poller.synced, &repo, &sha, ok);
+                    break;
+                }
                 Ok(Wake::MenuOpened) if refreshed.elapsed() >= RECENT => break,
                 Ok(Wake::MenuOpened) => continue,
                 Ok(Wake::CheckUpdates) => {
@@ -1547,6 +1649,25 @@ pub extern "C" fn runberth_app_main() -> c_int {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interrupted_repository_work_keeps_its_own_recovery_kind() {
+        let mut unfinished = activity::Unfinished {
+            key: "repo:owner/example".into(),
+            title: "Connecting example".into(),
+            verb: "Connecting".into(),
+            target: "ubuntu@host".into(),
+            target_identity: "target".into(),
+            started: 0,
+        };
+        assert_eq!(unfinished_kind(&unfinished), "repo:connect:owner/example");
+        unfinished.verb = "Disconnecting".into();
+        assert_eq!(unfinished_kind(&unfinished), "repo:disconnect:owner/example");
+        unfinished.verb = "Syncing".into();
+        assert_eq!(unfinished_kind(&unfinished), "repo:sync:owner/example");
+        unfinished.key = "cleanup".into();
+        assert_eq!(unfinished_kind(&unfinished), "cleanup");
+    }
 
     fn poller() -> Poller {
         Poller {
@@ -1715,12 +1836,18 @@ mod install_tests {
     }
 
     #[test]
-    fn a_changed_manifest_is_synced_once_per_version() {
+    fn a_failed_sync_can_retry_the_same_manifest() {
         assert!(!needs_sync("a", "a", None));
         assert!(needs_sync("a", "b", None));
-        // Tried for b, and it failed: not again until the file changes.
-        assert!(!needs_sync("a", "b", Some(&"b".to_owned())));
-        assert!(needs_sync("a", "c", Some(&"b".to_owned())));
+        let mut synced = HashMap::from([("o/repo".to_owned(), "b".to_owned())]);
+        assert!(!needs_sync("a", "b", synced.get("o/repo")));
+        finish_sync_attempt(&mut synced, "o/repo", "b", false);
+        assert!(needs_sync("a", "b", synced.get("o/repo")));
+        synced.insert("o/repo".into(), "c".into());
+        finish_sync_attempt(&mut synced, "o/repo", "b", false);
+        assert_eq!(synced.get("o/repo").map(String::as_str), Some("c"));
+        finish_sync_attempt(&mut synced, "o/repo", "c", true);
+        assert!(!needs_sync("a", "c", synced.get("o/repo")));
     }
 
     #[test]

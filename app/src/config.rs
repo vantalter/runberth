@@ -168,6 +168,21 @@ pub fn settings_path() -> PathBuf {
     config_dir().join("settings.json")
 }
 
+/// Explicit CLI recovery after the owner inspected an interrupted remote
+/// operation. No server mutation is implied by removing the local guard.
+pub fn acknowledge_interrupted() -> Result<String, String> {
+    let path = config_dir().join("unverified-change");
+    acknowledge_interrupted_at(&path)
+}
+
+fn acknowledge_interrupted_at(path: &Path) -> Result<String, String> {
+    let record =
+        fs::read_to_string(path).map_err(|error| format!("Cannot read interrupted change: {error}"))?;
+    let label = record.splitn(3, '\n').nth(2).unwrap_or("the server").to_owned();
+    fs::remove_file(path).map_err(|error| format!("Cannot acknowledge interrupted change: {error}"))?;
+    Ok(label)
+}
+
 /// Reads the settings, writing the template first if there are none.
 pub fn load(path: &Path) -> Result<Config, String> {
     match fs::read_to_string(path) {
@@ -209,6 +224,17 @@ pub fn load(path: &Path) -> Result<Config, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manual_acknowledgment_removes_only_the_local_retry_guard() {
+        let dir = std::env::temp_dir().join(format!("runberth-ack-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("unverified-change");
+        fs::write(&path, "repo:connect:o/r\nidentity\nubuntu@host").unwrap();
+        assert_eq!(acknowledge_interrupted_at(&path).unwrap(), "ubuntu@host");
+        assert!(!path.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn the_template_has_no_server_yet() {

@@ -90,7 +90,9 @@ where they are kept. With options, changes them:
   --token-stdin             store the GitHub token read from stdin, as in
                             `gh auth token | runberth config --token-stdin`,
                             in the macOS Keychain or the Secret Service
-  --remove-token            remove the stored GitHub token";
+  --remove-token            remove the stored GitHub token
+  --acknowledge-interrupted  after inspecting server and GitHub state, clear
+                            an interrupted operation's local retry guard";
 
 /// Shows the settings, or applies the options as the Settings window would.
 fn configure(options: &[&str]) -> Result<(), String> {
@@ -133,6 +135,12 @@ fn configure(options: &[&str]) -> Result<(), String> {
             "--remove-token" => {
                 token::remove()?;
                 println!("GitHub token removed");
+                rest = tail;
+                continue;
+            }
+            "--acknowledge-interrupted" => {
+                let target = config::acknowledge_interrupted()?;
+                println!("Acknowledged interrupted change on {target}");
                 rest = tail;
                 continue;
             }

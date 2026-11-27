@@ -184,6 +184,28 @@ impl GitHub {
         }
     }
 
+    /// Whether GitHub still has Runberth's runner for this repository.
+    pub fn runner_exists(&self, repo: &str) -> Result<bool, String> {
+        let name = format!("runberth-{}", repo.split_once('/').map_or(repo, |(_, name)| name));
+        let listing: serde_json::Value = self
+            .get(&format!("/repos/{repo}/actions/runners?name={name}&per_page=100"))?
+            .into_json()
+            .map_err(|_| "Unexpected answer from GitHub".to_owned())?;
+        let runners = listing["runners"]
+            .as_array()
+            .ok_or("Unexpected runner list from GitHub".to_owned())?;
+        let matches = runners
+            .iter()
+            .filter(|runner| runner["name"].as_str() == Some(name.as_str()))
+            .count();
+        if matches > 1 {
+            return Err(format!(
+                "Several GitHub runners named {name}; review them manually"
+            ));
+        }
+        Ok(matches == 1)
+    }
+
     pub fn jobs(&self, repo: &str, run: u64) -> Result<Vec<Job>, String> {
         let jobs: Jobs = self
             .get(&format!("/repos/{repo}/actions/runs/{run}/jobs?per_page=30"))?

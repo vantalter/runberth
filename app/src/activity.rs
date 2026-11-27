@@ -391,6 +391,8 @@ pub struct Unfinished {
     #[serde(default)]
     pub key: String,
     pub title: String,
+    #[serde(default)]
+    pub verb: String,
     pub target: String,
     #[serde(default)]
     pub target_identity: String,
@@ -419,6 +421,8 @@ fn uncertain_change() -> Option<String> {
     let target = lines.next().unwrap_or("the server");
     let recovery = if kind == "cleanup" {
         "review a fresh cleanup plan before trying again"
+    } else if kind.starts_with("repo:") {
+        "use Test Connection to check the repository on this server and GitHub"
     } else {
         "use Test Connection before trying again"
     };
@@ -427,16 +431,25 @@ fn uncertain_change() -> Option<String> {
     ))
 }
 
+pub fn uncertain_kind(identity: &str) -> Option<String> {
+    let saved = UNCERTAIN_IN_MEMORY
+        .lock()
+        .ok()
+        .and_then(|current| current.clone())
+        .or_else(|| std::fs::read_to_string(uncertain_path()).ok())?;
+    let mut lines = saved.splitn(3, '\n');
+    let kind = lines.next()?;
+    (lines.next()? == identity).then(|| kind.to_owned())
+}
+
 pub fn mark_uncertain(kind: &str, identity: &str, label: &str) {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     let path = uncertain_path();
     let _ = std::fs::create_dir_all(path.parent().expect("a settings folder"));
     let saved = format!("{kind}\n{identity}\n{label}");
-    if let Ok(mut current) = UNCERTAIN_IN_MEMORY.lock() {
-        *current = Some(saved.clone());
-    }
     let temporary = path.with_extension(format!("tmp.{}", std::process::id()));
+    let mut persisted = false;
     if let Ok(mut file) = std::fs::OpenOptions::new()
         .write(true)
         .create(true)
@@ -445,8 +458,11 @@ pub fn mark_uncertain(kind: &str, identity: &str, label: &str) {
         .open(&temporary)
     {
         if file.write_all(saved.as_bytes()).is_ok() && file.sync_all().is_ok() {
-            let _ = std::fs::rename(&temporary, &path);
+            persisted = std::fs::rename(&temporary, &path).is_ok();
         }
+    }
+    if let Ok(mut current) = UNCERTAIN_IN_MEMORY.lock() {
+        *current = (!persisted).then_some(saved);
     }
     changed();
 }
@@ -477,6 +493,7 @@ fn note_change(activity: &Activity, identity: Option<&str>) {
     let note = Unfinished {
         key: activity.key.clone(),
         title: activity.title.clone(),
+        verb: activity.verb.clone(),
         target: activity.target.clone(),
         target_identity: identity.map(str::to_owned).unwrap_or_else(|| {
             crate::config::load(&crate::config::settings_path())

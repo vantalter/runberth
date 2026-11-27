@@ -4,7 +4,7 @@
 //! token on stdin to unregister the runners or an explicit assertion that
 //! they were already removed from GitHub.
 
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -485,6 +485,27 @@ pub fn disconnect(repo: &str, api: Option<&dyn Api>, github_removed: bool) -> Re
     Ok(())
 }
 
+fn lock_idle_job(path: &Path, services_exist: bool) -> Result<Option<File>> {
+    if system::present(path) {
+        if system::is_symlink(path) {
+            bail!("Job lock is a symlink: {}", path.display());
+        }
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .context(path.display())?;
+        if !try_lock(lock.as_raw_fd())? {
+            bail!("A job lock is still held; inspect running builds");
+        }
+        Ok(Some(lock))
+    } else if services_exist {
+        bail!("Job lock is missing while runner services exist; inspect jobs before cleanup");
+    } else {
+        Ok(None)
+    }
+}
+
 pub fn execute(inventory: &Inventory, api: Option<&dyn Api>, github_removed: bool) -> Result<()> {
     if !system::is_root() {
         bail!("Execution requires root");
@@ -500,6 +521,14 @@ pub fn execute(inventory: &Inventory, api: Option<&dyn Api>, github_removed: boo
     if !inventory.runners.is_empty() && !github_removed && api.is_none() {
         bail!("Provide a GitHub token on stdin or --github-removed");
     }
+
+    // Hold the job gate before touching any service. Stopping a runner uses
+    // KillMode=control-group and would otherwise kill an active job before
+    // the old, later lock check could observe it.
+    let lock = lock_idle_job(
+        Path::new(paths::LOCK_FILE),
+        inventory.runners.iter().any(|runner| runner.unit.is_some()),
+    )?;
 
     // The dock holds broker sessions and starts runners: stop and remove it
     // before anything else.
@@ -523,21 +552,6 @@ pub fn execute(inventory: &Inventory, api: Option<&dyn Api>, github_removed: boo
     {
         system::run("systemctl", &["stop", unit])?;
     }
-    let lock_path = Path::new(paths::LOCK_FILE);
-    let lock = if lock_path.exists() {
-        let lock = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(lock_path)
-            .context(lock_path.display())?;
-        if !try_lock(lock.as_raw_fd())? {
-            bail!("A job lock is still held; inspect running builds");
-        }
-        Some(lock)
-    } else {
-        None
-    };
-
     step(3, CLEANUP, "Removing the runners' GitHub registrations");
     if let (false, Some(api)) = (github_removed, api) {
         for runner in &inventory.runners {
@@ -599,6 +613,28 @@ mod tests {
     const REPO_URL: &str = "https://api.github.com/repos/vantalter/example";
     const LIST_URL: &str =
         "https://api.github.com/repos/vantalter/example/actions/runners?name=runberth-example&per_page=100";
+
+    #[test]
+    fn busy_job_blocks_cleanup_before_any_service_is_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("host.lock");
+        let held = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        assert!(try_lock(held.as_raw_fd()).unwrap());
+        assert!(
+            lock_idle_job(&path, true)
+                .unwrap_err()
+                .0
+                .contains("job lock is still held")
+        );
+        drop(held);
+        assert!(lock_idle_job(&path, true).unwrap().is_some());
+        assert!(lock_idle_job(&dir.path().join("missing"), true).is_err());
+    }
 
     #[test]
     fn plan_fingerprint_changes_with_managed_resources() {
