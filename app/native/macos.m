@@ -28,6 +28,9 @@ static void emit(NSString *kind, NSString *value) {
 @property dispatch_source_t interruptSignal;
 /* SPUStandardUpdaterController when Sparkle is present, otherwise nil. */
 @property id updaterController;
+/* An update Sparkle has ready, waiting to install and relaunch until the
+ * change to the server under way ends. */
+@property(copy) void (^postponedUpdate)(void);
 /* The icon state from Rust, and the spinner's turn while jobs run. */
 @property NSString *iconState;
 @property CGFloat spin;
@@ -991,6 +994,18 @@ static ActivityWindow *activityWindow(void) {
     if (!shared)
         shared = [[ActivityWindow alloc] init];
     return shared;
+}
+
+/* Whether work that changes the server runs: an install or update, a
+ * cleanup, or a repository's connect, disconnect, or sync. */
+static BOOL changeRunning(void) {
+    for (NSDictionary *activity in activityWindow().activities) {
+        NSString *key = activity[@"key"];
+        if ([activity[@"running"] boolValue] &&
+            ([key isEqualToString:@"install"] || [key isEqualToString:@"cleanup"] || [key hasPrefix:@"repo:"]))
+            return YES;
+    }
+    return NO;
 }
 
 /* Clean Up…, a native destructive button, in a red-edged panel. While
@@ -2202,7 +2217,7 @@ static NSString *shellQuoted(NSString *path) {
     Class sparkle = NSClassFromString(@"SPUStandardUpdaterController");
     if (sparkle)
         self.updaterController = [[sparkle alloc] initWithStartingUpdater:YES
-                                                          updaterDelegate:nil
+                                                          updaterDelegate:self
                                                        userDriverDelegate:self];
     if (NSBundle.mainBundle.bundleIdentifier) {
         self.canNotify = YES;
@@ -2346,6 +2361,26 @@ static NSString *shellQuoted(NSString *path) {
 }
 // Sparkle's user driver: a menu bar app has no Dock icon to badge, so a
 // scheduled update is shown in its own window right away.
+/* Sparkle's SPUUpdaterDelegate: an update relaunches the app, which would
+ * cut an install, cleanup, or connect short and could leave the server half
+ * changed, so it waits until that work ends. */
+- (BOOL)updater:(id)updater
+    shouldPostponeRelaunchForUpdate:(id)item
+                 untilInvokingBlock:(void (^)(void))installHandler {
+    if (!changeRunning())
+        return NO;
+    self.postponedUpdate = installHandler;
+    return YES;
+}
+/* After each change of the work under way: a postponed update goes ahead
+ * once nothing changes the server. */
+- (void)resumePostponedUpdate {
+    if (!self.postponedUpdate || changeRunning())
+        return;
+    void (^install)(void) = self.postponedUpdate;
+    self.postponedUpdate = nil;
+    install();
+}
 - (BOOL)supportsGentleScheduledUpdateReminders {
     return YES;
 }
@@ -2464,8 +2499,10 @@ void native_settings_status(const char *status_json) {
       NSDictionary *state = parse(json);
       [settings status:state];
       // The Activity window follows the work with or without Settings.
-      if (state[@"activities"])
+      if (state[@"activities"]) {
           [activityWindow() update:state[@"activities"]];
+          [tray resumePostponedUpdate];
+      }
     });
 }
 

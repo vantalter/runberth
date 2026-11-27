@@ -62,6 +62,21 @@ fn counter_prefix(line: &str) -> Option<&str> {
     (prefix.len() < number.len() && !prefix.trim().is_empty()).then_some(prefix)
 }
 
+/// Whether work with this key changes the server: an install or update, a
+/// cleanup, and a repository's connect, disconnect, or sync. A connection
+/// test only reads.
+fn changes(key: &str) -> bool {
+    key == "install" || key == "cleanup" || key.starts_with("repo:")
+}
+
+/// "Installing Runberth" as "installing Runberth", to follow a colon.
+fn lowercase_first(title: &str) -> String {
+    let mut chars = title.chars();
+    chars
+        .next()
+        .map_or_else(String::new, |first| first.to_lowercase().chain(chars).collect())
+}
+
 /// A numbered step line, as `[3/7] Installing Runberth`: 3, 7, and its name.
 pub fn numbered(line: &str) -> Option<(u8, u8, &str)> {
     let rest = line.strip_prefix('[')?;
@@ -162,6 +177,30 @@ impl Activities {
         {
             return None;
         }
+        // One change to the server at a time: a second would race the first
+        // on the same host, so it ends at once, saying what it waits for.
+        if let Some(blocker) = changes(key).then(|| self.change_running()).flatten() {
+            let refused = format!(
+                "Couldn't start {}: {} is still running",
+                lowercase_first(title),
+                blocker
+            );
+            let id = self.begin_unchecked(key, title, repo, verb, now);
+            self.finish(id, false, &refused, now);
+            return None;
+        }
+        Some(self.begin_unchecked(key, title, repo, verb, now))
+    }
+
+    /// The title of the change to the server under way, if one is.
+    pub fn change_running(&self) -> Option<String> {
+        self.list
+            .iter()
+            .find(|activity| activity.running() && changes(&activity.key))
+            .map(|activity| activity.title.clone())
+    }
+
+    fn begin_unchecked(&mut self, key: &str, title: &str, repo: Option<&str>, verb: &str, now: i64) -> u64 {
         self.list.retain(Activity::running);
         self.next += 1;
         self.list.push(Activity {
@@ -181,7 +220,7 @@ impl Activities {
             target: String::new(),
             heard: None,
         });
-        Some(self.next)
+        self.next
     }
 
     pub fn step(&mut self, id: u64, step: &str) {
@@ -283,6 +322,7 @@ impl Handle {
 
     pub fn finish(self, ok: bool, result: &str) {
         if let Ok(mut activities) = ACTIVITIES.lock() {
+            forget_change(&activities, self.0);
             activities.finish(self.0, ok, result, now());
         }
         changed();
@@ -301,10 +341,67 @@ impl Handle {
 
     pub fn dismiss(self) {
         if let Ok(mut activities) = ACTIVITIES.lock() {
+            forget_change(&activities, self.0);
             activities.dismiss(self.0);
         }
         changed();
     }
+}
+
+/// A change to the server under way, kept in a file while it runs: if the
+/// app quits or crashes before it ends, the next launch says so, rather than
+/// leaving the server's state unknown or starting it again.
+#[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Unfinished {
+    pub title: String,
+    pub target: String,
+    pub started: i64,
+}
+
+fn unfinished_path() -> std::path::PathBuf {
+    crate::config::config_dir().join("unfinished-change.json")
+}
+
+/// Notes the change that starts, readable only by you.
+fn note_change(activity: &Activity) {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let note = Unfinished {
+        title: activity.title.clone(),
+        target: activity.target.clone(),
+        started: activity.started,
+    };
+    let path = unfinished_path();
+    let _ = std::fs::create_dir_all(path.parent().expect("a settings folder"));
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&path)
+    {
+        let _ = file.write_all(serde_json::to_string(&note).unwrap_or_default().as_bytes());
+    }
+}
+
+/// Forgets the change once it ends, however it ends.
+fn forget_change(activities: &Activities, id: u64) {
+    let change = activities
+        .list
+        .iter()
+        .any(|activity| activity.id == id && activity.running() && changes(&activity.key));
+    if change {
+        let _ = std::fs::remove_file(unfinished_path());
+    }
+}
+
+/// A change the app did not see end, from its last run, read once: the file
+/// goes, and nothing runs again on its own.
+pub fn take_unfinished() -> Option<Unfinished> {
+    let path = unfinished_path();
+    let text = std::fs::read_to_string(&path).ok()?;
+    let _ = std::fs::remove_file(&path);
+    serde_json::from_str(&text).ok()
 }
 
 /// Starts an activity, or None when the same work already runs.
@@ -316,18 +413,32 @@ pub fn begin(key: &str, title: &str) -> Option<Handle> {
 pub fn begin_for(key: &str, title: &str, repo: Option<&str>, verb: &str) -> Option<Handle> {
     let id = {
         let mut activities = ACTIVITIES.lock().ok()?;
-        let id = activities.begin(key, title, repo, verb, now())?;
+        let Some(id) = activities.begin(key, title, repo, verb, now()) else {
+            // Refused, as while another change runs: the reason is listed.
+            drop(activities);
+            changed();
+            return None;
+        };
         // The server it works on, as set when it starts.
         if let Some(activity) = activities.find_mut(id) {
             activity.target = crate::config::load(&crate::config::settings_path())
                 .ok()
                 .and_then(|config| config.server().map(crate::config::Server::label))
                 .unwrap_or_default();
+            if changes(key) {
+                note_change(activity);
+            }
         }
         id
     };
     changed();
     Some(Handle(id))
+}
+
+/// The change to the server under way, by its title, if one is: automatic
+/// work, as a sync, waits for its next turn instead of being refused.
+pub fn change_running() -> Option<String> {
+    ACTIVITIES.lock().ok()?.change_running()
 }
 
 /// Records work that already ended, such as one done by the native side.
@@ -445,6 +556,45 @@ mod tests {
         assert_eq!(
             running.line(42),
             "Updating Runberth on the server · Downloading Runberth v0.2.5 (runberth-x86_64)"
+        );
+    }
+
+    #[test]
+    fn one_change_to_the_server_runs_at_a_time() {
+        let mut activities = Activities::default();
+        let install = activities
+            .begin("install", "Installing Runberth on the server", None, "", 0)
+            .unwrap();
+        // A read goes ahead; a change says what it waits for.
+        assert!(
+            activities
+                .begin("test", "Testing the connection", None, "", 1)
+                .is_some()
+        );
+        assert_eq!(
+            activities.begin("repo:o/r", "Connecting r", Some("o/r"), "Connecting", 1),
+            None
+        );
+        let refused = activities
+            .current(1)
+            .into_iter()
+            .find(|a| a.key == "repo:o/r")
+            .unwrap();
+        assert!(!refused.running() && !refused.ok);
+        assert_eq!(
+            refused.result,
+            "Couldn't start connecting r: Installing Runberth on the server is still running"
+        );
+        assert_eq!(
+            activities.change_running().as_deref(),
+            Some("Installing Runberth on the server")
+        );
+        activities.finish(install, true, "Installed", 2);
+        assert_eq!(activities.change_running(), None);
+        assert!(
+            activities
+                .begin("cleanup", "Removing Runberth from the server", None, "", 3)
+                .is_some()
         );
     }
 

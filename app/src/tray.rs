@@ -205,6 +205,7 @@ pub unsafe extern "C" fn runberth_app_event(kind: *const c_char, value: *const c
     match kind.as_str() {
         "ready" => {
             activity::on_change(activities_changed);
+            report_unfinished();
             LOGIN.store(login::state(), Ordering::Relaxed);
             SPARKLE.store(unsafe { native::native_has_updater() } != 0, Ordering::Relaxed);
             if let Ok(config) = config::load(&config::settings_path()) {
@@ -264,7 +265,8 @@ pub unsafe extern "C" fn runberth_app_event(kind: *const c_char, value: *const c
             ),
         },
         "cleanup-preview" => {
-            let Some(activity) = activity::begin("cleanup", "Reading the cleanup plan") else {
+            // Only reads, so not a change to the server; its own key.
+            let Some(activity) = activity::begin("cleanup-plan", "Reading the cleanup plan") else {
                 return;
             };
             in_background(move || match read_plan() {
@@ -769,6 +771,30 @@ fn show_settings() {
 
 /// Removes Runberth from the server, as an activity with its steps: each line
 /// the server prints names one, or apt's package.
+/// A change to the server the app did not see end, as when it quit or
+/// crashed partway: said once, with what to do, and never started again.
+fn report_unfinished() {
+    let Some(unfinished) = activity::take_unfinished() else {
+        return;
+    };
+    let target = if unfinished.target.is_empty() {
+        "the server".to_owned()
+    } else {
+        unfinished.target.clone()
+    };
+    let result = format!(
+        "{} was interrupted: Runberth quit before it ended. Test Connection shows {target}'s state; check it before trying again",
+        unfinished.title
+    );
+    announce(
+        News::Problem,
+        &format!("{} was interrupted", unfinished.title),
+        "Check the server's state before trying again",
+        "",
+    );
+    activity::record("interrupted", &unfinished.title, false, &result);
+}
+
 /// What Settings' Server tab says about the server: {"state": "installed",
 /// "version"}, "absent", "unavailable" or "unreachable" with a "detail",
 /// or "none" without a server set.
@@ -1108,7 +1134,11 @@ impl Poller {
             let Ok(Some(current)) = github.manifest_sha(&runner.repo) else {
                 continue;
             };
-            if needs_sync(applied, &current, self.synced.get(&runner.repo)) {
+            // While another change runs, the sync waits for a later
+            // refresh rather than being refused and not tried again.
+            if needs_sync(applied, &current, self.synced.get(&runner.repo))
+                && activity::change_running().is_none()
+            {
                 self.synced.insert(runner.repo.clone(), current);
                 start_sync(runner.repo.clone());
             }
