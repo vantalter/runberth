@@ -274,6 +274,17 @@ static NSString *elapsedClock(long seconds) {
     return [NSString stringWithFormat:@"%02ld:%02ld", seconds / 60, seconds % 60];
 }
 
+/* "1 minute, 4 seconds", for VoiceOver, which reads "01:04" poorly. */
+static NSString *spokenDuration(long seconds) {
+    static NSDateComponentsFormatter *formatter;
+    if (!formatter) {
+        formatter = [[NSDateComponentsFormatter alloc] init];
+        formatter.unitsStyle = NSDateComponentsFormatterUnitsStyleFull;
+        formatter.allowedUnits = NSCalendarUnitHour | NSCalendarUnitMinute | NSCalendarUnitSecond;
+    }
+    return [formatter stringFromTimeInterval:MAX(seconds, 0)] ?: @"";
+}
+
 /* A rounded box, drawn in the system's colours in light and dark mode. */
 static NSBox *roundedBox(NSColor *fill, CGFloat radius) {
     NSBox *box = [[NSBox alloc] init];
@@ -331,6 +342,16 @@ static NSBox *ruleLine(void) {
 - (void)viewDidChangeEffectiveAppearance {
     [super viewDidChangeEffectiveAppearance];
     [self updateColor];
+}
+/* For VoiceOver, an indeterminate progress indicator. */
+- (BOOL)isAccessibilityElement {
+    return !self.hidden;
+}
+- (NSAccessibilityRole)accessibilityRole {
+    return NSAccessibilityProgressIndicatorRole;
+}
+- (NSString *)accessibilityLabel {
+    return @"In progress";
 }
 - (void)setSpinning:(BOOL)spinning {
     if (_spinning == spinning && (!spinning || [self.ring animationForKey:@"turn"]))
@@ -421,6 +442,8 @@ static NSString *shortTitle(NSString *title) {
 /* How the work ended, for the footer's dot: succeeded, or ended with a
  * next step to take, which is neither a success nor an error. */
 @property BOOL succeeded, notice;
+/* Whether it ran when last shown, so its end is announced once. */
+@property BOOL wasRunning;
 /* The activity it shows, to restyle the log when its text size changes. */
 @property NSDictionary *activity;
 /* Called when the entry's height changes, so the window fits it. */
@@ -497,6 +520,7 @@ static NSString *shortTitle(NSString *title) {
         self.disclosure.title = @"";
         self.disclosure.target = self;
         self.disclosure.action = @selector(toggle:);
+        self.disclosure.accessibilityLabel = @"Operation details";
         self.detailsButton = [NSButton buttonWithTitle:@"Operation details" target:self action:@selector(toggleByTitle:)];
         self.detailsButton.bordered = NO;
         self.detailsButton.font = [NSFont systemFontOfSize:13 weight:NSFontWeightMedium];
@@ -553,6 +577,8 @@ static NSString *shortTitle(NSString *title) {
             [self.dot.heightAnchor constraintEqualToConstant:6],
         ]];
         self.status = textLabel(11, NSFontWeightRegular, NSColor.secondaryLabelColor);
+        // The dot repeats the words beside it.
+        self.dot.accessibilityElement = NO;
         self.footer = stackOf(@[ self.dot, self.status ],
                             NSUserInterfaceLayoutOrientationHorizontal, NSLayoutAttributeCenterY, 6);
         self.footer.hidden = YES;
@@ -627,6 +653,8 @@ static NSString *shortTitle(NSString *title) {
     long now = (long)NSDate.date.timeIntervalSince1970;
     long end = self.ended ? self.ended.longValue : now;
     self.timer.stringValue = elapsedClock(end - self.started.longValue);
+    self.timer.accessibilityLabel = [NSString
+        stringWithFormat:@"%@ %@", self.ended ? @"Took" : @"Elapsed", spokenDuration(end - self.started.longValue)];
     NSColor *dot = NSColor.tertiaryLabelColor;
     NSString *status;
     if (self.ended) {
@@ -754,6 +782,14 @@ static NSString *shortTitle(NSString *title) {
 
     self.spinner.spinning = running;
     self.icon.hidden = running;
+    // Its end, said once by VoiceOver, not every second it runs.
+    if (self.wasRunning && !running)
+        NSAccessibilityPostNotificationWithUserInfo(NSApp.mainWindow ?: (id)self.view,
+                                                    NSAccessibilityAnnouncementRequestedNotification, @{
+                                                        NSAccessibilityAnnouncementKey : activity[@"result"] ?: title,
+                                                        NSAccessibilityPriorityKey : @(NSAccessibilityPriorityHigh),
+                                                    });
+    self.wasRunning = running;
     if (!running) {
         // A notice, as a reachable server without Runberth, is information
         // with a next step: neither a check nor a cross.
@@ -777,6 +813,8 @@ static NSString *shortTitle(NSString *title) {
         self.stepName.font = [NSFont systemFontOfSize:12];
         self.stepName.textColor = NSColor.secondaryLabelColor;
         self.stepCount.stringValue = [NSString stringWithFormat:@"Step %@ of %@", progress[0], progress[1]];
+        // The bar measures finished steps; said as the step under way.
+        self.bar.accessibilityValueDescription = self.stepCount.stringValue;
     } else {
         self.stepName.stringValue = reason;
         self.stepName.textColor = ok ? NSColor.secondaryLabelColor : errorColor();
@@ -863,6 +901,8 @@ static NSString *shortTitle(NSString *title) {
                                                 backing:NSBackingStoreBuffered
                                                   defer:YES];
     self.window.title = @"Runberth Activity";
+    // Tab moves through the disclosures, Copy logs, and the logs in order.
+    self.window.autorecalculatesKeyViewLoop = YES;
     self.window.contentView = content;
     self.window.releasedWhenClosed = NO;
     self.window.delegate = self;
@@ -1160,12 +1200,15 @@ static NSScrollView *readingView(CGFloat height) {
     keyHelp.target = self;
     keyHelp.action = @selector(showKeyHelp:);
     keyHelp.toolTip = @"About SSH keys, host keys, and localhost";
+    keyHelp.accessibilityLabel = @"SSH key help";
     self.installButton = pushButton(@"Install Runberth…", self, @selector(installRunberth:));
     // The server's state, a test's result, work under way, or a settings
     // error: one line under the buttons, never an empty band.
     self.statusIcon = [[NSImageView alloc] init];
     self.statusIcon.symbolConfiguration =
         [NSImageSymbolConfiguration configurationWithPointSize:NSFont.smallSystemFontSize weight:NSFontWeightMedium];
+    // The line beside it says the same in words.
+    self.statusIcon.accessibilityElement = NO;
     self.errorLine = statusLine(300);
     self.statusAction = [NSButton buttonWithTitle:@"Show Activity…" target:self action:@selector(openActivity:)];
     self.statusAction.bordered = NO;
@@ -1781,6 +1824,8 @@ static NSString *shellQuoted(NSString *path) {
     self.window.styleMask = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable;
     self.window.releasedWhenClosed = NO;
     self.window.delegate = self;
+    // Tab follows the reading order, as controls appear and hide.
+    self.window.autorecalculatesKeyViewLoop = YES;
     [self.window center];
 }
 - (void)show:(NSDictionary *)state {
@@ -1880,6 +1925,7 @@ static NSString *shellQuoted(NSString *path) {
     disclosure.bezelStyle = NSBezelStyleDisclosure;
     [disclosure setButtonType:NSButtonTypePushOnPushOff];
     disclosure.title = @"";
+    disclosure.accessibilityLabel = @"Show raw plan";
     NSButton *rawTitle = [NSButton buttonWithTitle:@"Show Raw Plan" target:nil action:nil];
     rawTitle.bordered = NO;
     rawTitle.font = [NSFont systemFontOfSize:12];
@@ -1915,6 +1961,7 @@ static NSString *shellQuoted(NSString *path) {
                                                             backing:NSBackingStoreBuffered
                                                               defer:NO];
     sheet.contentView = content;
+    sheet.autorecalculatesKeyViewLoop = YES;
     [sheet setContentSize:content.fittingSize];
     // The disclosure and its words show the raw plan; the sheet grows.
     __weak NSWindow *weakSheet = sheet;
@@ -2314,7 +2361,9 @@ static NSString *shellQuoted(NSString *path) {
     [self.spinTimer invalidate];
     self.spinTimer = nil;
     self.status.button.image = trayIcon(state, 0);
-    if (![state isEqualToString:@"running"])
+    // With Reduce Motion on, the spinner badge holds still: the tooltip and
+    // menu still say what runs.
+    if (![state isEqualToString:@"running"] || NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion)
         return;
     // About 1.2 seconds a turn; the timer stops when the jobs do.
     self.spin = 0;
@@ -2342,6 +2391,8 @@ static NSString *shellQuoted(NSString *path) {
     self.status.button.title = badge.length ? badge : @"";
     self.status.button.imagePosition = badge.length ? NSImageLeft : NSImageOnly;
     self.status.button.toolTip = spec[@"tooltip"];
+    // VoiceOver says the same: the server's state and the work under way.
+    self.status.button.accessibilityLabel = spec[@"tooltip"];
     [self fill:self.status.menu items:spec[@"items"]];
 }
 // Show banners even though the app counts as active while its menu is open.

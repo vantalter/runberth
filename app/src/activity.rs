@@ -9,6 +9,7 @@
 //!
 //! A result stays for a few minutes, or until the next activity starts.
 
+use std::collections::VecDeque;
 use std::sync::{Mutex, OnceLock};
 
 use serde::Serialize;
@@ -17,6 +18,21 @@ use serde::Serialize;
 const KEEP_RESULT: i64 = 5 * 60;
 /// The most output lines an activity keeps; the oldest go first.
 const KEEP_OUTPUT: usize = 5000;
+/// The longest line kept whole: output is for reading, and a runaway line,
+/// as a minified file printed by mistake, must not hold megabytes.
+const KEEP_LINE: usize = 4000;
+
+/// A line as kept: whole, or cut at KEEP_LINE characters with a note.
+fn bounded(line: &str) -> String {
+    match line.char_indices().nth(KEEP_LINE) {
+        None => line.to_owned(),
+        Some((end, _)) => format!(
+            "{} … [{} more characters not kept]",
+            &line[..end],
+            line[end..].chars().count()
+        ),
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Activity {
@@ -44,7 +60,7 @@ pub struct Activity {
     pub verb: String,
     /// Every line the work printed, for Show Output.
     #[serde(skip)]
-    pub output: Vec<String>,
+    pub output: VecDeque<String>,
     /// Step n of m, from the work's numbered lines, as `[3/7] Installing
     /// Runberth`; None from work that prints none, as an older server.
     pub progress: Option<(u8, u8)>,
@@ -215,7 +231,7 @@ impl Activities {
             repo: repo.map(str::to_owned),
             verb: verb.to_owned(),
             notice: false,
-            output: Vec::new(),
+            output: VecDeque::new(),
             progress: None,
             target: String::new(),
             heard: None,
@@ -228,15 +244,16 @@ impl Activities {
             // The output keeps the line as it came, except that a counter
             // redrawn in place, as apt's `(Reading database ... 45%`,
             // replaces its previous count rather than adding a line each time.
-            let redrawn = activity.output.last().is_some_and(|last| {
+            let redrawn = activity.output.back().is_some_and(|last| {
                 counter_prefix(last).is_some_and(|prefix| counter_prefix(step) == Some(prefix))
             });
             if redrawn {
-                activity.output.pop();
+                activity.output.pop_back();
             }
-            activity.output.push(step.to_owned());
+            activity.output.push_back(bounded(step));
+            // The oldest go first, without moving the rest.
             if activity.output.len() > KEEP_OUTPUT {
-                activity.output.remove(0);
+                activity.output.pop_front();
             }
             let name = if let Some((number, total, name)) = numbered(step) {
                 activity.progress = Some((number, total));
@@ -599,6 +616,30 @@ mod tests {
     }
 
     #[test]
+    fn a_flood_of_output_stays_bounded_and_quick() {
+        let mut activities = Activities::default();
+        let id = activities.begin("cleanup", "Cleaning up", None, "", 0).unwrap();
+        let huge = "x".repeat(1_000_000);
+        activities.step(id, &huge);
+        let started = std::time::Instant::now();
+        for n in 0..100_000 {
+            activities.step(id, &format!("line {n} of a long package install"));
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+        let output = &activities.current(1)[0].output;
+        assert_eq!(output.len(), KEEP_OUTPUT);
+        assert!(output.iter().all(|line| line.chars().count() < KEEP_LINE + 60));
+        assert_eq!(
+            bounded(&huge[..KEEP_LINE + 5]),
+            format!("{} … [5 more characters not kept]", &huge[..KEEP_LINE])
+        );
+    }
+
+    #[test]
     fn a_counter_redrawn_in_place_keeps_one_line() {
         let mut activities = Activities::default();
         let id = activities.begin("cleanup", "Cleaning up", None, "", 0).unwrap();
@@ -655,7 +696,7 @@ mod tests {
         let output = &activities.current(9)[0].output;
         assert_eq!(output.len(), KEEP_OUTPUT);
         assert_eq!(
-            output.last().map(String::as_str),
+            output.back().map(String::as_str),
             Some((KEEP_OUTPUT + 9).to_string().as_str())
         );
     }

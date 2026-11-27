@@ -392,7 +392,12 @@ fn activity_lines() -> Vec<serde_json::Value> {
                 "target": activity.target,
                 "heard": activity.heard,
                 // Its latest output, which the card's details show.
-                "tail": activity.output[activity.output.len().saturating_sub(TAIL)..].join("\n"),
+                "tail": activity
+                    .output
+                    .range(activity.output.len().saturating_sub(TAIL)..)
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+                    .join("\n"),
             })
         })
         .collect()
