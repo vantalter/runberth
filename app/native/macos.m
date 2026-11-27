@@ -191,9 +191,7 @@ static NSTabViewItem *pane(NSString *title, NSImage *image, NSView *content) {
         [content.topAnchor constraintEqualToAnchor:view.topAnchor constant:20],
         [content.leadingAnchor constraintGreaterThanOrEqualToAnchor:view.leadingAnchor constant:18],
         [content.centerXAnchor constraintEqualToAnchor:view.centerXAnchor],
-        // At the top, with any spare height below it, never stretched into
-        // its rows while the window catches up with a change in its size.
-        [content.bottomAnchor constraintLessThanOrEqualToAnchor:view.bottomAnchor constant:-20],
+        [content.bottomAnchor constraintEqualToAnchor:view.bottomAnchor constant:-20],
         [view.widthAnchor constraintEqualToConstant:540],
     ]];
     controller.view = view;
@@ -1180,50 +1178,6 @@ static NSScrollView *readingView(CGFloat height) {
 }
 @end
 
-/* What to try when ssh fails, from its reason, with the command that shows
- * the same error in Terminal. */
-static NSAttributedString *connectionAdvice(NSString *reason, NSString *host, NSString *port, NSString *user) {
-    NSString *lower = reason.lowercaseString, *advice;
-    if ([lower containsString:@"host key verification failed"] ||
-        [lower containsString:@"remote host identification has changed"])
-        advice = @"The server's host key isn't in ~/.ssh/known_hosts, or it has changed. Connect once in Terminal "
-                 @"and check the fingerprint before accepting it. A changed key can mean the server was "
-                 @"reinstalled, or that something is in between.";
-    else if ([lower containsString:@"permission denied"])
-        advice = @"The server refused the key. Check the user and SSH key above, and that the key is in that "
-                 @"user's ~/.ssh/authorized_keys on the server.";
-    else if ([lower containsString:@"timed out"] || [lower containsString:@"refused"] ||
-             [lower containsString:@"no route"] || [lower containsString:@"could not resolve"])
-        advice = @"The server didn't answer. Check the host and port, that the server is running, and that its "
-                 @"firewall allows SSH.";
-    else
-        advice = @"Check the host, user, port, and key above.";
-    NSDictionary *text = @{
-        NSFontAttributeName : [NSFont systemFontOfSize:12],
-        NSForegroundColorAttributeName : NSColor.secondaryLabelColor,
-    };
-    NSMutableAttributedString *help = [[NSMutableAttributedString alloc]
-        initWithString:[advice stringByAppendingString:@"\n\nTo see the same error in Terminal:\n"]
-            attributes:text];
-    [help appendAttributedString:[[NSAttributedString alloc]
-                                     initWithString:[NSString stringWithFormat:@"ssh -p %@ %@@%@", port, user, host]
-                                         attributes:@{
-                                             NSFontAttributeName : [NSFont monospacedSystemFontOfSize:11
-                                                                                               weight:NSFontWeightRegular],
-                                             NSForegroundColorAttributeName : NSColor.labelColor,
-                                         }]];
-    return help;
-}
-
-@class Settings;
-/* The Settings tabs. macOS focuses a tab's first field when it appears,
- * selecting the host on the Server tab, and resizes the window to the size
- * the tab last asked for: once a tab shows, focus is cleared and the Server
- * tab is fitted to what it shows now. */
-@interface SettingsTabs : NSTabViewController
-@property(weak) Settings *settings;
-@end
-
 /* Server, GitHub, and General tabs. Edits are saved to settings.json shortly
  * after typing stops; Rust validates them and reports problems back. */
 @interface Settings : NSObject <NSWindowDelegate, NSTextFieldDelegate>
@@ -1270,15 +1224,6 @@ static NSAttributedString *connectionAdvice(NSString *reason, NSString *host, NS
 @property NSImageView *stateIcon;
 @property RingSpinner *stateSpinner;
 @property NSTextField *stateTitle, *stateDetail;
-/* In an error: the reason in red, and Show Details with what to try. */
-@property NSTextField *stateReason, *stateHelp;
-@property NSButton *stateDisclosure, *stateDetailsButton, *testButton;
-@property NSStackView *stateDetailsRow, *stateContent;
-/* Set on opening: the first time the window becomes key, no field takes
- * focus. */
-@property BOOL clearFocus;
-/* The Server tab's form and panels, measured to size the window. */
-@property NSStackView *serverContent;
 @property NSButton *statusAction;
 /* A settings error, such as a host that is not one, until an edit fixes
  * it; it comes first on that line. */
@@ -1291,19 +1236,6 @@ static NSAttributedString *connectionAdvice(NSString *reason, NSString *host, NS
 /* The activities Rust sent last, for the buttons they keep off. */
 @property NSArray<NSDictionary *> *activities;
 @property NSTimer *saveTimer;
-/* Sizes the window to the Server tab's form and panels, when it shows. */
-- (void)fitServerTab;
-@end
-
-@implementation SettingsTabs
-- (void)tabView:(NSTabView *)tabView didSelectTabViewItem:(NSTabViewItem *)item {
-    [super tabView:tabView didSelectTabViewItem:item];
-    // After macOS's own focusing and resizing for the switch.
-    dispatch_async(dispatch_get_main_queue(), ^{
-      [self.view.window makeFirstResponder:nil];
-      [self.settings fitServerTab];
-    });
-}
 @end
 
 @implementation Settings
@@ -1339,7 +1271,6 @@ static NSAttributedString *connectionAdvice(NSString *reason, NSString *host, NS
     ]);
     NSView *cleanup = [self cleanupSection];
     NSStackView *stack = column(@[ grid, state, cleanup ]);
-    self.serverContent = stack;
     stack.spacing = 14;
     stack.alignment = NSLayoutAttributeCenterX;
     [stack setCustomSpacing:20 afterView:grid];
@@ -1378,12 +1309,10 @@ static NSAttributedString *connectionAdvice(NSString *reason, NSString *host, NS
     self.stateTitle = [NSTextField wrappingLabelWithString:@""];
     self.stateTitle.font = [NSFont systemFontOfSize:14 weight:NSFontWeightSemibold];
     self.stateTitle.maximumNumberOfLines = 2;
-    // Two lines: what it found, and the server.
-    self.stateDetail = [NSTextField wrappingLabelWithString:@""];
+    self.stateDetail = [NSTextField labelWithString:@""];
     self.stateDetail.font = [NSFont systemFontOfSize:12];
     self.stateDetail.textColor = NSColor.secondaryLabelColor;
-    self.stateDetail.maximumNumberOfLines = 2;
-    self.stateDetail.preferredMaxLayoutWidth = 200;
+    self.stateDetail.lineBreakMode = NSLineBreakByTruncatingTail;
     // The title keeps its words; the line beneath gives way, whole on hover.
     [self.stateTitle setContentCompressionResistancePriority:NSLayoutPriorityDefaultHigh
                                               forOrientation:NSLayoutConstraintOrientationHorizontal];
@@ -1396,42 +1325,12 @@ static NSAttributedString *connectionAdvice(NSString *reason, NSString *host, NS
     self.statusAction.hidden = YES;
     NSStackView *detail = row(@[ self.stateDetail, self.statusAction ]);
     detail.spacing = 4;
-    self.stateReason = [NSTextField wrappingLabelWithString:@""];
-    self.stateReason.font = [NSFont systemFontOfSize:12];
-    self.stateReason.textColor = errorColor();
-    self.stateReason.hidden = YES;
-    self.stateReason.preferredMaxLayoutWidth = 330;
-    self.stateDisclosure = [[NSButton alloc] init];
-    self.stateDisclosure.bezelStyle = NSBezelStyleDisclosure;
-    [self.stateDisclosure setButtonType:NSButtonTypePushOnPushOff];
-    self.stateDisclosure.title = @"";
-    self.stateDisclosure.target = self;
-    self.stateDisclosure.action = @selector(toggleStateDetails:);
-    self.stateDisclosure.accessibilityLabel = @"Show details";
-    self.stateDetailsButton = [NSButton buttonWithTitle:@"Show Details" target:self action:@selector(toggleStateDetails:)];
-    self.stateDetailsButton.bordered = NO;
-    self.stateDetailsButton.font = [NSFont systemFontOfSize:12];
-    self.stateDetailsRow = row(@[ self.stateDisclosure, self.stateDetailsButton ]);
-    self.stateDetailsRow.spacing = 2;
-    self.stateDetailsRow.hidden = YES;
-    // What to try, and the full error, selectable to copy the command.
-    self.stateHelp = [NSTextField wrappingLabelWithString:@""];
-    self.stateHelp.font = [NSFont systemFontOfSize:12];
-    self.stateHelp.textColor = NSColor.secondaryLabelColor;
-    self.stateHelp.selectable = YES;
-    self.stateHelp.hidden = YES;
-    self.stateHelp.preferredMaxLayoutWidth = 330;
-    NSStackView *texts = column(@[ self.stateTitle, detail, self.stateReason, self.stateDetailsRow, self.stateHelp ]);
+    NSStackView *texts = column(@[ self.stateTitle, detail ]);
     texts.spacing = 3;
-    [texts setCustomSpacing:6 afterView:self.stateReason];
     // The words take all the width the buttons leave.
     [texts setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
     NSButton *test = pushButton(@"Test Connection", tray, @selector(testConnection:));
-    self.testButton = test;
     NSStackView *content = row(@[ slot, texts, test, self.installButton ]);
-    // The words stretch, so the buttons keep to the right edge.
-    content.distribution = NSStackViewDistributionFill;
-    self.stateContent = content;
     content.spacing = 10;
     content.alignment = NSLayoutAttributeCenterY;
     [content setCustomSpacing:12 afterView:slot];
@@ -1839,8 +1738,7 @@ static NSString *const CommandLinePath = @"/usr/local/bin/runberth";
                                                         self.host.stringValue]
                            : @"";
     self.stateTitle.stringValue = title;
-    // What it found, then the server on a line of its own.
-    NSString *line = detail.length && target.length ? [NSString stringWithFormat:@"%@\n%@", detail, target]
+    NSString *line = detail.length && target.length ? [NSString stringWithFormat:@"%@ · %@", detail, target]
                                                     : detail.length ? detail : target;
     self.stateDetail.stringValue = line;
     self.stateDetail.toolTip = line.length ? line : nil;
@@ -1849,71 +1747,10 @@ static NSString *const CommandLinePath = @"/usr/local/bin/runberth";
     self.stateIcon.hidden = spinning || symbol == nil;
     self.stateSpinner.spinning = spinning;
     self.statusAction.hidden = !activity;
-    // Ordinary states: no error lines, both buttons, all centred.
-    self.stateReason.hidden = YES;
-    self.stateDetailsRow.hidden = YES;
-    self.stateHelp.hidden = YES;
-    self.installButton.hidden = NO;
-    self.testButton.title = @"Test Connection";
-    self.stateContent.alignment = NSLayoutAttributeCenterY;
     self.statePanel.fillColor = tint ? [tint colorWithAlphaComponent:0.08] : [NSColor.labelColor colorWithAlphaComponent:0.05];
     self.statePanel.borderColor = tint ? [tint colorWithAlphaComponent:0.3] : NSColor.separatorColor;
     // VoiceOver reads the panel as its title and line.
     self.statePanel.accessibilityLabel = [NSString stringWithFormat:@"%@. %@", title, line];
-}
-/* A connection that failed: the server as host:port · user, the reason in
- * red, and Show Details with what to try for that reason. Only Test Again
- * beside it, as there is nothing to install while it fails. */
-- (void)showConnectionError:(NSString *)reason {
-    NSString *host = self.host.stringValue, *port = self.port.stringValue.length ? self.port.stringValue : @"22";
-    NSString *user = self.user.stringValue.length ? self.user.stringValue : @"ubuntu";
-    // ssh's reason, without the host it repeats.
-    NSString *prefix = [host stringByAppendingString:@": "];
-    if ([reason hasPrefix:prefix])
-        reason = [reason substringFromIndex:prefix.length];
-    [self showServerState:@"Couldn't connect to the server" detail:@"" symbol:@"xmark.circle.fill" tint:errorColor()
-                 spinning:NO activity:NO];
-    NSString *where = [NSString stringWithFormat:@"%@:%@ · %@", host, port, user];
-    self.stateDetail.stringValue = where;
-    self.stateDetail.toolTip = where;
-    self.stateReason.stringValue = reason;
-    self.stateReason.hidden = reason.length == 0;
-    self.stateDetailsRow.hidden = NO;
-    self.stateHelp.attributedStringValue = connectionAdvice(reason, host, port, user);
-    self.stateHelp.hidden = self.stateDisclosure.state != NSControlStateValueOn;
-    self.installButton.hidden = YES;
-    self.testButton.title = @"Test Again";
-    self.stateContent.alignment = NSLayoutAttributeTop;
-    self.statePanel.accessibilityLabel = [NSString stringWithFormat:@"Couldn't connect to the server. %@. %@", where, reason];
-}
-- (void)toggleStateDetails:(id)sender {
-    if (sender != self.stateDisclosure)
-        self.stateDisclosure.state =
-            self.stateDisclosure.state == NSControlStateValueOn ? NSControlStateValueOff : NSControlStateValueOn;
-    self.stateHelp.hidden = self.stateDisclosure.state != NSControlStateValueOn;
-    [self fitServerTab];
-}
-/* The Server tab takes the height its panels need, keeping its top edge,
- * as an error's details open or a state's lines change. */
-- (void)fitServerTab {
-    NSTabViewController *tabs = (NSTabViewController *)self.window.contentViewController;
-    if (![tabs isKindOfClass:NSTabViewController.class] || tabs.selectedTabViewItemIndex != 0)
-        return;
-    // Measured from the form and panels, plus the tab's margins above and
-    // below: the tab's own view keeps the size it was last given.
-    NSViewController *controller = tabs.tabViewItems[0].viewController;
-    [controller.view layoutSubtreeIfNeeded];
-    NSSize size = NSMakeSize(NSWidth(controller.view.bounds), self.serverContent.fittingSize.height + 40);
-    controller.preferredContentSize = size;
-    // The window's content, below its toolbar, takes exactly that height.
-    NSRect frame = self.window.frame;
-    NSRect content = [self.window contentRectForFrameRect:frame];
-    if (fabs(NSHeight(content) - size.height) < 0.5)
-        return;
-    content.size.height = size.height;
-    NSRect fitted = [self.window frameRectForContentRect:content];
-    fitted.origin.y = NSMaxY(frame) - NSHeight(fitted);
-    [self.window setFrame:fitted display:YES animate:NO];
 }
 /* The Server tab from what is known: the state panel, which of Install
  * Runberth… and Update Server… its button is, and whether cleanup is
@@ -1955,7 +1792,8 @@ static NSString *const CommandLinePath = @"/usr/local/bin/runberth";
                      spinning:YES
                      activity:mutation];
     } else if ([state isEqualToString:@"failed"]) {
-        [self showConnectionError:tested];
+        [self showServerState:@"Couldn't connect" detail:tested symbol:@"xmark.circle.fill" tint:errorColor()
+                     spinning:NO activity:NO];
     } else if ([state isEqualToString:@"installed"]) {
         NSString *version = [NSString stringWithFormat:@"Runberth %@", self.serverState[@"version"] ?: @""];
         [self showServerState:@"Installed on the server"
@@ -1975,7 +1813,8 @@ static NSString *const CommandLinePath = @"/usr/local/bin/runberth";
         [self showServerState:@"Status unavailable" detail:detail symbol:@"exclamationmark.triangle.fill"
                          tint:warningColor() spinning:NO activity:NO];
     } else if ([state isEqualToString:@"unreachable"]) {
-        [self showConnectionError:detail];
+        [self showServerState:@"Can't reach the server" detail:detail symbol:@"xmark.circle.fill" tint:errorColor()
+                     spinning:NO activity:NO];
     } else if ([state isEqualToString:@"none"]) {
         [self showServerState:@"No server set" detail:@"Enter the host above" symbol:nil tint:nil spinning:NO
                      activity:NO];
@@ -2008,7 +1847,6 @@ static NSString *const CommandLinePath = @"/usr/local/bin/runberth";
     self.cleanupReason.stringValue = reason ?: @"";
     self.cleanupReason.hidden = reason == nil;
     self.cleanupReasonRule.hidden = reason == nil;
-    [self fitServerTab];
 }
 - (void)openActivity:(id)sender {
     [activityWindow() showActivity:nil];
@@ -2132,10 +1970,6 @@ static NSString *shellQuoted(NSString *path) {
             openURL:[NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.notifications"]];
 }
 - (void)windowDidBecomeKey:(NSNotification *)notification {
-    if (self.clearFocus) {
-        self.clearFocus = NO;
-        [self.window makeFirstResponder:nil];
-    }
     // The keychain or GitHub may have changed while the window was away.
     emit(@"token-check", @"");
     [self refreshNotificationPermission];
@@ -2149,8 +1983,7 @@ static NSString *shellQuoted(NSString *path) {
     [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:DonateURL]];
 }
 - (void)build {
-    SettingsTabs *tabs = [[SettingsTabs alloc] init];
-    tabs.settings = self;
+    NSTabViewController *tabs = [[NSTabViewController alloc] init];
     tabs.tabStyle = NSTabViewControllerTabStyleToolbar;
     [tabs addTabViewItem:pane(@"Server", symbol(@"server.rack", @"Server"), [self server])];
     [tabs addTabViewItem:pane(@"GitHub", symbol(@"key", @"GitHub"), [self github])];
@@ -2197,13 +2030,8 @@ static NSString *shellQuoted(NSString *path) {
     // Since macOS 14 an app cannot always activate itself; show the window anyway.
     [self.window orderFrontRegardless];
     // No field is selected on opening, so a glance cannot overwrite the
-    // host; Tab moves to it. macOS focuses the first field when the window
-    // becomes key, which may come after this, so that clears it too.
+    // host; Tab moves to it.
     [self.window makeFirstResponder:nil];
-    self.clearFocus = YES;
-    dispatch_async(dispatch_get_main_queue(), ^{
-      [self.window makeFirstResponder:nil];
-    });
 }
 /* Updates the status lines that the dictionary names. */
 - (void)cleanup:(id)sender {
