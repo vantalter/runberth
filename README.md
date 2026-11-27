@@ -134,7 +134,7 @@ Preview the recorded resources from your computer, or on the VPS with `sudo /opt
 runberth cleanup
 ```
 
-`runberth cleanup --execute` removes them, and in the macOS app **Clean Up…** in Settings > Server does the same after you review the plan and confirm. Follow the [cleanup guide](docs/cleanup.md) to unregister runners and remove tracked server resources. Workflow files and repository manifests remain in their repositories. Cleanup covers recorded installation resources; it cannot guarantee removal of arbitrary changes made by workflow code.
+`runberth cleanup --execute` removes them, and in the macOS app **Remove Runberth…** in Settings > Server does the same after you review the plan and confirm. Follow the [cleanup guide](docs/cleanup.md) to unregister runners and remove tracked server resources. Workflow files and repository manifests remain in their repositories. Cleanup covers recorded installation resources; it cannot guarantee removal of arbitrary changes made by workflow code.
 
 ## Development
 

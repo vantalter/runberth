@@ -1048,11 +1048,13 @@ static BOOL changeRunning(void) {
     return NO;
 }
 
-/* Clean Up…, a native destructive button, in a red-edged panel. While
+/* Remove Runberth…, a destructive button filled red, in a red-edged panel. While
  * cleanup is unavailable, as on a server without Runberth, the button is
  * disabled and the panel and its icon turn grey; the text stays readable,
  * with the reason beneath it. */
 @interface CleanupButton : NSButton
+/* Its title, kept when it is redrawn in red or not. */
+@property(copy) NSString *label;
 @property(weak) NSBox *panel;
 @property(weak) NSImageView *icon;
 @property(weak) NSTextField *heading;
@@ -1060,7 +1062,46 @@ static BOOL changeRunning(void) {
 @implementation CleanupButton
 - (void)setEnabled:(BOOL)enabled {
     [super setEnabled:enabled];
+    [self restyle];
+}
+/* An inactive window draws no button colour, so a title meant for the red
+ * would vanish on the grey: it follows the window's state. */
+- (void)viewDidMoveToWindow {
+    [super viewDidMoveToWindow];
+    [NSNotificationCenter.defaultCenter removeObserver:self];
+    if (!self.window)
+        return;
+    for (NSNotificationName name in @[ NSWindowDidBecomeKeyNotification, NSWindowDidResignKeyNotification ])
+        [NSNotificationCenter.defaultCenter addObserver:self
+                                               selector:@selector(windowChanged:)
+                                                   name:name
+                                                 object:self.window];
+    [self restyle];
+}
+- (void)windowChanged:(NSNotification *)notification {
+    [self restyle];
+}
+- (void)dealloc {
+    [NSNotificationCenter.defaultCenter removeObserver:self];
+}
+/* Filled with the warning mark's red while cleanup is available: white
+ * text on the dark red of light mode, near-black on the light red of dark
+ * mode, either way readable. */
+- (void)restyle {
+    BOOL enabled = self.enabled;
     self.hasDestructiveAction = enabled;
+    self.bezelColor = enabled ? errorColor() : nil;
+    NSColor *onRed = [NSColor colorWithName:nil
+                            dynamicProvider:^NSColor *(NSAppearance *appearance) {
+                              BOOL dark = [appearance bestMatchFromAppearancesWithNames:@[
+                                  NSAppearanceNameAqua, NSAppearanceNameDarkAqua
+                              ]] == NSAppearanceNameDarkAqua;
+                              return dark ? [NSColor colorWithWhite:0.1 alpha:1] : NSColor.whiteColor;
+                            }];
+    BOOL red = enabled && self.window.keyWindow;
+    NSDictionary *attributes = red ? @{NSForegroundColorAttributeName : onRed, NSFontAttributeName : self.font}
+                                   : @{NSFontAttributeName : self.font};
+    self.attributedTitle = [[NSAttributedString alloc] initWithString:self.label ?: self.title attributes:attributes];
     NSColor *tint = enabled ? errorColor() : NSColor.tertiaryLabelColor;
     self.panel.fillColor = enabled ? [tint colorWithAlphaComponent:0.07] : NSColor.quaternaryLabelColor;
     self.panel.borderColor = enabled ? [tint colorWithAlphaComponent:0.35] : NSColor.separatorColor;
@@ -1266,7 +1307,7 @@ static NSScrollView *readingView(CGFloat height) {
         bullet.textColor = NSColor.secondaryLabelColor;
         [lines addObject:bullet];
     }
-    // Why Clean Up… is unavailable, when it is.
+    // Why Remove Runberth… is unavailable, when it is.
     self.cleanupReason = [NSTextField wrappingLabelWithString:@""];
     self.cleanupReason.font = [NSFont systemFontOfSize:12];
     self.cleanupReason.textColor = NSColor.secondaryLabelColor;
@@ -1280,7 +1321,10 @@ static NSScrollView *readingView(CGFloat height) {
     for (NSView *view in [lines subarrayWithRange:NSMakeRange(1, lines.count - 1)])
         [view.leadingAnchor constraintEqualToAnchor:warning.leadingAnchor].active = YES;
 
-    CleanupButton *button = [CleanupButton buttonWithTitle:@"Clean Up…" target:self action:@selector(cleanup:)];
+    // The same words as the sheet's button: the ellipsis says this one asks
+    // first.
+    CleanupButton *button = [CleanupButton buttonWithTitle:@"Remove Runberth…" target:self action:@selector(cleanup:)];
+    button.label = @"Remove Runberth…";
     button.bezelStyle = NSBezelStyleRounded;
     self.cleanupButton = button;
     [self.cleanupButton setContentHuggingPriority:NSLayoutPriorityRequired
@@ -1938,9 +1982,14 @@ static NSString *shellQuoted(NSString *path) {
     NSButton *cancel = pushButton(@"Cancel", self, @selector(endCleanupSheet:));
     cancel.tag = NSModalResponseCancel;
     cancel.keyEquivalent = @"\r";
-    NSButton *remove = pushButton(@"Remove Runberth", self, @selector(endCleanupSheet:));
+    // Red, as the panel's button that opened it.
+    CleanupButton *remove = [CleanupButton buttonWithTitle:@"Remove Runberth"
+                                                    target:self
+                                                    action:@selector(endCleanupSheet:)];
+    remove.bezelStyle = NSBezelStyleRounded;
+    remove.label = @"Remove Runberth";
     remove.tag = NSModalResponseOK;
-    remove.hasDestructiveAction = YES;
+    remove.enabled = YES;
     NSView *gap = [[NSView alloc] init];
     [gap setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
     NSStackView *buttons = row(@[ gap, remove, cancel ]);
