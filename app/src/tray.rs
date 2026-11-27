@@ -59,6 +59,8 @@ static INSTALLED: AtomicI32 = AtomicI32::new(-1);
 static SERVER_STATE: Mutex<Option<serde_json::Value>> = Mutex::new(None);
 /// The exact server tested by the latest connection test.
 static TESTED_SERVER: Mutex<Option<(u64, config::Server)>> = Mutex::new(None);
+/// The form as last loaded or saved while Settings is open.
+static SETTINGS_BASE: Mutex<Option<serde_json::Value>> = Mutex::new(None);
 
 /// What `runberth install` or `update` does to the server, in the words its
 /// activity and notification use.
@@ -226,6 +228,11 @@ pub unsafe extern "C" fn runberth_app_event(kind: *const c_char, value: *const c
         "quit-now" => quit(),
         "open-settings" => show_settings(),
         "settings-change" => change_settings(&value),
+        "settings-closed" => {
+            if let Ok(mut base) = SETTINGS_BASE.lock() {
+                *base = None;
+            }
+        }
         "settings-test" => test_connection(),
         "token-save" => in_background(move || {
             let result = token::store(&value);
@@ -265,7 +272,7 @@ pub unsafe extern "C" fn runberth_app_event(kind: *const c_char, value: *const c
                     activity.dismiss();
                     let server = config.server().expect("validated server");
                     show_plan(server, &plan, false);
-                    activity::clear_uncertain("cleanup", &server.label());
+                    activity::clear_uncertain("cleanup", &server.identity());
                 }
                 Err(error) => activity.finish(false, &format!("Couldn't read the cleanup plan: {error}")),
             });
@@ -282,7 +289,8 @@ pub unsafe extern "C" fn runberth_app_event(kind: *const c_char, value: *const c
                     (Ok((config, plan)), Some((was, resources)))
                         if cleanup_matches(&config, &plan, &was, &resources) =>
                     {
-                        cleanup_server(activity, &config);
+                        activity.set_target(config.server().expect("validated server"));
+                        cleanup_server(activity, &config, &plan);
                     }
                     (Ok((config, plan)), _) => {
                         activity.dismiss();
@@ -409,9 +417,19 @@ fn start_operation(command: &'static str, repo: String) {
     } else {
         ("Disconnecting", format!("Disconnecting {name}"))
     };
+    let config = match config::load(&config::settings_path()) {
+        Ok(config) => config,
+        Err(error) => {
+            activity::record("config", &title, false, &error);
+            return;
+        }
+    };
     let Some(activity) = activity::begin_for(&format!("repo:{repo}"), &title, Some(&repo), verb) else {
         return;
     };
+    if let Some(server) = config.server() {
+        activity.set_target(server);
+    }
     // You started it, and it takes a minute or more: say so.
     let body = if command == "connect" {
         "This takes a minute or so; the menu shows each step"
@@ -420,7 +438,7 @@ fn start_operation(command: &'static str, repo: String) {
     };
     announce(News::Started, &title, body, &format!("https://github.com/{repo}"));
     in_background(move || {
-        let result = run_operation(command, &repo, &activity);
+        let result = run_operation(&config, command, &repo, &activity);
         let (ok, result_line, body) = match (&result, command) {
             (Ok(()), "connect") => (
                 true,
@@ -460,7 +478,7 @@ fn needs_sync(applied: &str, current: &str, tried: Option<&String>) -> bool {
 
 /// Applies a repository's changed manifest on the server, then says what
 /// changed: the server's "Installed for…", "Removed…", and "Kept…" lines.
-fn start_sync(repo: String) {
+fn start_sync(repo: String, config: config::Config) {
     let name = runs::short(&repo).to_owned();
     let Some(activity) = activity::begin_for(
         &format!("repo:{repo}"),
@@ -470,9 +488,12 @@ fn start_sync(repo: String) {
     ) else {
         return;
     };
+    if let Some(server) = config.server() {
+        activity.set_target(server);
+    }
     in_background(move || {
         let mut output = String::new();
-        let result = stream_on_server(&["sync", &repo], true, |line| {
+        let result = stream_with_config(&config, &["sync", &repo], true, |line| {
             activity.step(line);
             output.push_str(line);
             output.push('\n');
@@ -513,19 +534,20 @@ fn sync_summary(output: &str) -> String {
 
 /// Runs the operation; on failure, the reason and the page that helps.
 fn run_operation(
+    config: &config::Config,
     command: &str,
     repo: &str,
     activity: &activity::Handle,
 ) -> Result<(), (String, Option<String>)> {
     if command == "connect" {
-        let config = config::load(&config::settings_path()).map_err(|error| (error, None))?;
-        let token = token::read(&config).map_err(|error| (error, None))?;
+        let token = token::read(config).map_err(|error| (error, None))?;
         github::GitHub::new(token)
             .check_manifest(repo)
             .map_err(|missing| (missing.message, Some(missing.page)))?;
     }
     // Each line the server prints is the operation's latest step.
-    stream_on_server(&[command, repo], true, |line| activity.step(line)).map_err(|error| (error, None))
+    stream_with_config(config, &[command, repo], true, |line| activity.step(line))
+        .map_err(|error| (error, None))
 }
 
 /// Passes each non-empty line of `output` to `line`, as it arrives. A
@@ -551,13 +573,6 @@ fn each_line(output: impl std::io::Read, mut line: impl FnMut(&str)) {
         }
     }
     emit(&mut current);
-}
-
-/// Runs `runberth REMOTE...` on the server like run_on_server, passing each
-/// line it prints to `line` as it arrives, for work that takes minutes.
-fn stream_on_server(remote: &[&str], token: bool, mut line: impl FnMut(&str)) -> Result<(), String> {
-    let config = config::load(&config::settings_path())?;
-    stream_with_config(&config, remote, token, &mut line)
 }
 
 fn stream_with_config(
@@ -711,8 +726,14 @@ fn show_settings() {
         Ok(config) => (config, String::new()),
         Err(error) => (config::Config::parse("{}").expect("empty settings parse"), error),
     };
+    let fields = settings::fields(&config);
+    if let Ok(mut base) = SETTINGS_BASE.lock() {
+        if base.is_none() {
+            *base = Some(fields.clone());
+        }
+    }
     let window = json!({
-        "fields": settings::fields(&config),
+        "fields": fields,
         "login": LOGIN.load(Ordering::Relaxed),
         "token_stored": token::is_stored(),
         "sparkle": SPARKLE.load(Ordering::Relaxed),
@@ -744,7 +765,20 @@ fn report_unfinished() {
     } else {
         "install"
     };
-    activity::mark_uncertain(kind, &target);
+    let identity = if unfinished.target_identity.is_empty() {
+        config::load(&config::settings_path())
+            .ok()
+            .and_then(|config| {
+                config
+                    .server()
+                    .filter(|server| server.label() == target)
+                    .map(config::Server::identity)
+            })
+            .unwrap_or_default()
+    } else {
+        unfinished.target_identity.clone()
+    };
+    activity::mark_uncertain(kind, &identity, &target);
     let result = format!(
         "{} was interrupted: Runberth quit before it ended. Test Connection shows {target}'s state; check it before trying again",
         unfinished.title
@@ -777,7 +811,20 @@ fn read_plan() -> Result<(config::Config, String), String> {
     let config = config::load(&config::settings_path())?;
     config.server().ok_or("Enter the server's host first")?;
     let plan = run_with_config(&config, &["cleanup"], false)?;
-    Ok((config, String::from_utf8_lossy(&plan).trim_end().to_owned()))
+    let plan = String::from_utf8_lossy(&plan).trim_end().to_owned();
+    cleanup_fingerprint(&plan)?;
+    Ok((config, plan))
+}
+
+fn cleanup_fingerprint(plan: &str) -> Result<&str, String> {
+    let fingerprint = plan
+        .lines()
+        .find_map(|line| line.strip_prefix("Plan fingerprint: "))
+        .ok_or("This server cannot bind cleanup to a reviewed plan; update Runberth first")?;
+    if fingerprint.len() != 64 || !fingerprint.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err("The server returned an invalid cleanup plan fingerprint".into());
+    }
+    Ok(fingerprint)
 }
 
 fn cleanup_matches(
@@ -809,10 +856,20 @@ fn show_plan(server: &config::Server, plan: &str, changed: bool) {
     );
 }
 
-fn cleanup_server(activity: activity::Handle, config: &config::Config) {
+fn cleanup_server(activity: activity::Handle, config: &config::Config, plan: &str) {
+    let fingerprint = match cleanup_fingerprint(plan) {
+        Ok(fingerprint) => fingerprint,
+        Err(error) => return activity.finish(false, &error),
+    };
     let result = stream_with_config(
         config,
-        &["cleanup", "--execute", "--github-token-stdin"],
+        &[
+            "cleanup",
+            "--execute",
+            "--github-token-stdin",
+            "--expected-plan",
+            fingerprint,
+        ],
         true,
         |line| {
             activity.step(line);
@@ -824,7 +881,7 @@ fn cleanup_server(activity: activity::Handle, config: &config::Config) {
             *removed = server;
         }
     } else if let Some(server) = config.server() {
-        activity::mark_uncertain("cleanup", &server.label());
+        activity::mark_uncertain("cleanup", &server.identity(), &server.label());
     }
     let (ok, title, body) = match result {
         Ok(()) => (true, "Removed Runberth from the server".to_owned(), String::new()),
@@ -854,6 +911,7 @@ fn install_in_app(args: &[String]) {
         Ok(target) => target,
         Err(error) => return finish_install(activity, change, Err(error), None),
     };
+    activity.set_target(&target);
     let pinned = match serde_json::to_string(&target) {
         Ok(pinned) => pinned,
         Err(error) => return finish_install(activity, change, Err(error.to_string()), None),
@@ -901,9 +959,9 @@ fn finish_install(
     });
     if let Some(target) = target {
         if result.is_ok() {
-            activity::clear_uncertain("install", &target.label());
+            activity::clear_uncertain("install", &target.identity());
         } else {
-            activity::mark_uncertain("install", &target.label());
+            activity::mark_uncertain("install", &target.identity(), &target.label());
         }
     }
     let (ok, title, body) = match result {
@@ -988,12 +1046,19 @@ fn install_arguments(choice: &str) -> Result<Vec<String>, String> {
 
 fn change_settings(form: &str) {
     let path = config::settings_path();
+    let base = SETTINGS_BASE.lock().ok().and_then(|base| base.clone());
     let result = serde_json::from_str(form)
         .map_err(|_| "Unexpected settings form".to_owned())
-        .and_then(|form| settings::apply(&path, &form));
+        .and_then(|form| {
+            let base = base.ok_or("Settings must be reopened before saving".to_owned())?;
+            settings::apply_with_base(&path, &form, &base)
+        });
     let error = result.as_ref().err().cloned().unwrap_or_default();
     native::settings_status(&json!({"error": error}).to_string());
-    if result.is_ok() {
+    if let Ok(merged) = result {
+        if let Ok(mut base) = SETTINGS_BASE.lock() {
+            *base = Some(merged);
+        }
         if let Ok(config) = config::load(&path) {
             set_update_checks(config.check_updates);
         }
@@ -1070,7 +1135,7 @@ fn test_connection() {
         }
         match server::check(&server) {
             Ok(status) => {
-                activity::clear_uncertain("install", &server.label());
+                activity::clear_uncertain("install", &server.identity());
                 let repos = status.runners.as_ref().map_or(0, Vec::len);
                 let noun = if repos == 1 { "repository" } else { "repositories" };
                 activity.finish(
@@ -1081,7 +1146,7 @@ fn test_connection() {
             // SSH worked: the connection is fine, and the next step is to
             // install Runberth, not to fix anything.
             Err(server::Fault::NotInstalled) => {
-                activity::clear_uncertain("install", &server.label());
+                activity::clear_uncertain("install", &server.identity());
                 activity.notice("Connected: Runberth is not installed; choose Install Runberth…");
             }
             Err(server::Fault::Unreachable(reason)) => {
@@ -1156,7 +1221,12 @@ fn rejected_line() -> String {
 impl Poller {
     /// Syncs each connected repository whose .github/runberth.json changed
     /// since the server applied it, as when packages were added to it.
-    fn sync_changed_manifests(&mut self, github: &github::GitHub, status: Option<&server::Status>) {
+    fn sync_changed_manifests(
+        &mut self,
+        github: &github::GitHub,
+        status: Option<&server::Status>,
+        config: &config::Config,
+    ) {
         if self
             .manifests_checked
             .is_some_and(|checked| checked.elapsed() < MANIFEST_INTERVAL)
@@ -1179,7 +1249,7 @@ impl Poller {
                 && activity::change_running().is_none()
             {
                 self.synced.insert(runner.repo.clone(), current);
-                start_sync(runner.repo.clone());
+                start_sync(runner.repo.clone(), config.clone());
             }
         }
     }
@@ -1294,7 +1364,7 @@ impl Poller {
         let names: Vec<String> = repos.iter().map(|repo| repo.repo.clone()).collect();
         self.tracker.retain(&names);
         if let Some(github) = &github {
-            self.sync_changed_manifests(github, last_status.as_ref());
+            self.sync_changed_manifests(github, last_status.as_ref(), &config);
         }
         let rejected = repos
             .iter()

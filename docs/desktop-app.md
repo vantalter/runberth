@@ -122,6 +122,10 @@ When the server answers but has no Runberth, as a new server or one just cleaned
 
 If cleanup stops without a confirmed result, review a fresh cleanup plan before another server change. A connection test alone cannot confirm that GitHub registrations were removed.
 
+The app sends the reviewed plan's fingerprint back to the server when cleanup executes. If managed resources changed, the server stops before removing anything and asks for a new review. Older servers without this check must be updated before the app can remove Runberth.
+
+Settings saves preserve unrelated fields changed by the command line while the window is open. If the same field changed in both places, the app asks you to reopen Settings and review the value. Saves replace the JSON file atomically.
+
 `connect` and `disconnect` read a GitHub token from stdin when one is piped, as in `gh auth token | runberth connect OWNER/REPO`, and otherwise use the token stored for the app. Run `runberth --help` for the options.
 
 ## What the app is doing

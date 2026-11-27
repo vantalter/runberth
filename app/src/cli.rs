@@ -115,8 +115,7 @@ fn configure(options: &[&str]) -> Result<(), String> {
         println!("  {:<14} {stored}", "GitHub token");
         return Ok(());
     }
-    let mut form = settings::fields(&current);
-    let mut changed = false;
+    let mut changes = Vec::new();
     let mut rest = options;
     while let [option, tail @ ..] = rest {
         let field = match *option {
@@ -152,12 +151,11 @@ fn configure(options: &[&str]) -> Result<(), String> {
         if field == "notifications" && !matches!(*value, "all" | "failures" | "off") {
             return Err("--notifications must be all, failures, or off".into());
         }
-        form[field] = serde_json::json!(value);
-        changed = true;
+        changes.push((field, *value));
         rest = tail;
     }
-    if changed {
-        settings::apply(&path, &form)?;
+    if !changes.is_empty() {
+        settings::apply_patch(&path, &changes)?;
         println!("Saved {}", path.display());
     }
     Ok(())

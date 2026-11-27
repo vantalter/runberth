@@ -10,6 +10,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use crate::bail;
 use crate::error::{Context, Result};
@@ -213,6 +214,32 @@ pub fn show_plan(inventory: &Inventory) -> Result<()> {
     println!("  newly installed apt packages: {packages}");
     println!("  source repository workflows are outside this cleanup");
     Ok(())
+}
+
+/// Hash every resource and identity used by the cleanup plan. The desktop
+/// app sends this back on execute; an intervening management change then
+/// makes execution fail before removal starts.
+pub fn plan_fingerprint(inventory: &Inventory) -> Result<String> {
+    let runners: Vec<_> = inventory
+        .runners
+        .iter()
+        .map(|runner| {
+            serde_json::json!({
+                "entry": runner.entry,
+                "unit": runner.unit,
+                "agent_id": runner.agent_id,
+            })
+        })
+        .collect();
+    let state = serde_json::json!({
+        "runners": runners,
+        "swap": inventory.swap,
+        "packages": inventory.packages,
+        "dock": crate::dock::on_demand(),
+        "sudoers": sudoers_rule(),
+        "shared": has_shared_marker(&inventory.root)?,
+    });
+    Ok(format!("{:x}", Sha256::digest(state.to_string().as_bytes())))
 }
 
 /// Find a registration whose local .runner was never written or was lost.
@@ -572,6 +599,21 @@ mod tests {
     const REPO_URL: &str = "https://api.github.com/repos/vantalter/example";
     const LIST_URL: &str =
         "https://api.github.com/repos/vantalter/example/actions/runners?name=runberth-example&per_page=100";
+
+    #[test]
+    fn plan_fingerprint_changes_with_managed_resources() {
+        let root = tempfile::tempdir().unwrap();
+        let mut inventory = Inventory {
+            root: root.path().to_owned(),
+            runners: Vec::new(),
+            swap: None,
+            packages: Vec::new(),
+        };
+        let original = plan_fingerprint(&inventory).unwrap();
+        assert_eq!(original.len(), 64);
+        inventory.packages.push("gcc".into());
+        assert_ne!(plan_fingerprint(&inventory).unwrap(), original);
+    }
 
     #[test]
     fn only_runberths_sudo_rule_is_recognized() {

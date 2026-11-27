@@ -2196,6 +2196,7 @@ static NSString *shellQuoted(NSString *path) {
 - (void)windowWillClose:(NSNotification *)notification {
     if (self.saveTimer)
         [self save];
+    emit(@"settings-closed", @"");
 }
 - (void)chooseKey:(id)sender {
     NSOpenPanel *panel = [NSOpenPanel openPanel];

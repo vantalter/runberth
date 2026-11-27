@@ -333,6 +333,18 @@ impl Handle {
         self.0
     }
 
+    pub fn set_target(&self, server: &crate::config::Server) {
+        if let Ok(mut activities) = ACTIVITIES.lock() {
+            if let Some(activity) = activities.find_mut(self.0) {
+                activity.target = server.label();
+                if changes(&activity.key) {
+                    note_change(activity, Some(&server.identity()));
+                }
+            }
+        }
+        changed();
+    }
+
     pub fn step(&self, step: &str) {
         if let Ok(mut activities) = ACTIVITIES.lock() {
             activities.step(self.0, step);
@@ -380,6 +392,8 @@ pub struct Unfinished {
     pub key: String,
     pub title: String,
     pub target: String,
+    #[serde(default)]
+    pub target_identity: String,
     pub started: i64,
 }
 
@@ -399,7 +413,10 @@ fn uncertain_change() -> Option<String> {
         .ok()
         .and_then(|current| current.clone())
         .or_else(|| std::fs::read_to_string(uncertain_path()).ok())?;
-    let (kind, target) = saved.split_once('\n')?;
+    let mut lines = saved.splitn(3, '\n');
+    let kind = lines.next()?;
+    let _identity = lines.next()?;
+    let target = lines.next().unwrap_or("the server");
     let recovery = if kind == "cleanup" {
         "review a fresh cleanup plan before trying again"
     } else {
@@ -410,12 +427,12 @@ fn uncertain_change() -> Option<String> {
     ))
 }
 
-pub fn mark_uncertain(kind: &str, target: &str) {
+pub fn mark_uncertain(kind: &str, identity: &str, label: &str) {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     let path = uncertain_path();
     let _ = std::fs::create_dir_all(path.parent().expect("a settings folder"));
-    let saved = format!("{kind}\n{target}");
+    let saved = format!("{kind}\n{identity}\n{label}");
     if let Ok(mut current) = UNCERTAIN_IN_MEMORY.lock() {
         *current = Some(saved.clone());
     }
@@ -434,14 +451,17 @@ pub fn mark_uncertain(kind: &str, target: &str) {
     changed();
 }
 
-pub fn clear_uncertain(kind: &str, target: &str) {
-    let expected = format!("{kind}\n{target}");
+pub fn clear_uncertain(kind: &str, identity: &str) {
     let current = UNCERTAIN_IN_MEMORY
         .lock()
         .ok()
         .and_then(|value| value.clone())
         .or_else(|| std::fs::read_to_string(uncertain_path()).ok());
-    if current.as_deref() == Some(expected.as_str()) {
+    if current.as_deref().and_then(|value| value.split('\n').nth(1)) == Some(identity)
+        && current
+            .as_deref()
+            .is_some_and(|value| value.starts_with(&format!("{kind}\n")))
+    {
         if let Ok(mut value) = UNCERTAIN_IN_MEMORY.lock() {
             *value = None;
         }
@@ -451,13 +471,19 @@ pub fn clear_uncertain(kind: &str, target: &str) {
 }
 
 /// Notes the change that starts, readable only by you.
-fn note_change(activity: &Activity) {
+fn note_change(activity: &Activity, identity: Option<&str>) {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     let note = Unfinished {
         key: activity.key.clone(),
         title: activity.title.clone(),
         target: activity.target.clone(),
+        target_identity: identity.map(str::to_owned).unwrap_or_else(|| {
+            crate::config::load(&crate::config::settings_path())
+                .ok()
+                .and_then(|config| config.server().map(crate::config::Server::identity))
+                .unwrap_or_default()
+        }),
         started: activity.started,
     };
     let path = unfinished_path();
@@ -515,7 +541,7 @@ pub fn begin_for(key: &str, title: &str, repo: Option<&str>, verb: &str) -> Opti
                 .and_then(|config| config.server().map(crate::config::Server::label))
                 .unwrap_or_default();
             if changes(key) {
-                note_change(activity);
+                note_change(activity, None);
             }
         }
         id

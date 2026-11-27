@@ -20,7 +20,12 @@ const DRY_RUN: &str = "Dry run only.";
 pub fn resources(plan: &str) -> Vec<&str> {
     plan.lines()
         .map(str::trim)
-        .filter(|line| !line.is_empty() && *line != HEADING && !line.starts_with(DRY_RUN))
+        .filter(|line| {
+            !line.is_empty()
+                && *line != HEADING
+                && !line.starts_with(DRY_RUN)
+                && !line.starts_with("Plan fingerprint: ")
+        })
         .collect()
 }
 
@@ -126,6 +131,12 @@ mod tests {
   something new from a later server
 Dry run only. Use --execute with a GitHub removal mode after review.
 ";
+
+    #[test]
+    fn fingerprint_is_protocol_metadata_not_a_removable_resource() {
+        let plan = "Runberth server cleanup plan:\n  swap: /swapfile\nPlan fingerprint: abcdef\n";
+        assert_eq!(resources(plan), vec!["swap: /swapfile"]);
+    }
 
     #[test]
     fn the_plan_is_grouped_without_its_terminal_advice() {

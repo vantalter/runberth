@@ -3,6 +3,9 @@
 //! fields it does not show.
 
 use std::fs;
+use std::io::Write;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
 use serde_json::{Map, Value, json};
@@ -33,9 +36,78 @@ fn text<'a>(form: &'a Value, name: &str) -> &'a str {
     form[name].as_str().unwrap_or_default().trim()
 }
 
+const FIELDS: [&str; 8] = [
+    "host",
+    "user",
+    "port",
+    "key",
+    "token_command",
+    "interval",
+    "notifications",
+    "check_updates",
+];
+
+fn with_lock<T>(path: &Path, work: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    config::load(path)?;
+    let lock_path = path.with_extension("lock");
+    let lock = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&lock_path)
+        .map_err(|error| format!("Cannot lock settings: {error}"))?;
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err(format!(
+            "Cannot lock settings: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    work()
+}
+
 /// Writes the form's values into the settings file. Other fields, and the
 /// file's other settings, are kept.
+#[cfg(test)]
 pub fn apply(path: &Path, form: &Value) -> Result<(), String> {
+    with_lock(path, || apply_unlocked(path, form))
+}
+
+/// Apply only fields edited since this window was opened. A concurrent edit
+/// to the same field requires reopening Settings rather than overwriting it.
+pub fn apply_with_base(path: &Path, form: &Value, base: &Value) -> Result<Value, String> {
+    with_lock(path, || {
+        let current = fields(&config::load(path)?);
+        let mut merged = current.clone();
+        for field in FIELDS {
+            if form[field] != base[field] {
+                if current[field] != base[field] && current[field] != form[field] {
+                    return Err(format!(
+                        "{field} changed outside Settings; reopen Settings to review it"
+                    ));
+                }
+                merged[field] = form[field].clone();
+            }
+        }
+        apply_unlocked(path, &merged)?;
+        // The window still displays `form`; keep its baseline aligned with
+        // those controls so a later save does not undo outside edits.
+        Ok(form.clone())
+    })
+}
+
+/// CLI changes are applied to a freshly read form while holding the same lock.
+pub fn apply_patch(path: &Path, changes: &[(&str, &str)]) -> Result<(), String> {
+    with_lock(path, || {
+        let mut form = fields(&config::load(path)?);
+        for (field, value) in changes {
+            form[*field] = json!(value);
+        }
+        apply_unlocked(path, &form)
+    })
+}
+
+fn apply_unlocked(path: &Path, form: &Value) -> Result<(), String> {
     let port: u16 = text(form, "port")
         .parse()
         .ok()
@@ -67,8 +139,9 @@ pub fn apply(path: &Path, form: &Value) -> Result<(), String> {
         id @ ("all" | "failures" | "off") => id,
         _ => "all",
     };
-    // Load creates the file from the template when there is none.
-    config::load(path)?;
+    if fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Err("Refusing to write settings through a symlink".into());
+    }
     let current =
         fs::read_to_string(path).map_err(|error| format!("Cannot read {}: {error}", path.display()))?;
     let mut settings: Value = serde_json::from_str(&current)
@@ -102,7 +175,26 @@ pub fn apply(path: &Path, form: &Value) -> Result<(), String> {
         json!(form["check_updates"].as_bool().unwrap_or(true)),
     );
     let text = serde_json::to_string_pretty(&settings).expect("JSON serializes") + "\n";
-    fs::write(path, text).map_err(|error| format!("Cannot write {}: {error}", path.display()))
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|error| error.to_string())?
+        .as_nanos();
+    let temporary = path.with_extension(format!("tmp.{}.{nonce}", std::process::id()));
+    let result = (|| {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temporary)?;
+        file.write_all(text.as_bytes())?;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        file.sync_all()?;
+        fs::rename(&temporary, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result.map_err(|error| format!("Cannot write {}: {error}", path.display()))
 }
 
 #[cfg(test)]
@@ -173,6 +265,33 @@ mod tests {
         fs::write(&path, "{ broken").unwrap();
         assert!(apply(&path, &form()).unwrap_err().contains("not valid JSON"));
         assert_eq!(fs::read_to_string(&path).unwrap(), "{ broken");
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn form_merges_independent_cli_changes_and_rejects_conflicts() {
+        let path = temp("merge");
+        fs::write(&path, r#"{"server":{"host":"old"},"interval_seconds":20}"#).unwrap();
+        let base = fields(&config::load(&path).unwrap());
+        let mut edited = base.clone();
+        edited["host"] = json!("new");
+        apply_patch(&path, &[("interval", "40")]).unwrap();
+        apply_with_base(&path, &edited, &base).unwrap();
+        let saved = fields(&config::load(&path).unwrap());
+        assert_eq!(saved["host"], "new");
+        assert_eq!(saved["interval"], "40");
+
+        let before = saved;
+        let mut edited = before.clone();
+        edited["host"] = json!("local");
+        apply_patch(&path, &[("host", "external")]).unwrap();
+        assert!(
+            apply_with_base(&path, &edited, &before)
+                .unwrap_err()
+                .contains("reopen Settings")
+        );
+        assert_eq!(fields(&config::load(&path).unwrap())["host"], "external");
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 }

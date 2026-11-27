@@ -2,6 +2,8 @@
 //! apply without restarting the app.
 
 use std::fs;
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -101,6 +103,11 @@ impl Server {
             format!("{}@{}", self.user, self.host.trim())
         }
     }
+
+    /// Exact connection identity for operation recovery, including port and key.
+    pub fn identity(&self) -> String {
+        serde_json::to_string(self).expect("Server serializes")
+    }
 }
 
 impl Config {
@@ -170,8 +177,30 @@ pub fn load(path: &Path) -> Result<Config, String> {
                 fs::create_dir_all(dir)
                     .map_err(|error| format!("Cannot create {}: {error}", dir.display()))?;
             }
-            fs::write(path, TEMPLATE).map_err(|error| format!("Cannot write {}: {error}", path.display()))?;
-            Config::parse(TEMPLATE)
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(|error| error.to_string())?
+                .as_nanos();
+            let temporary = path.with_extension(format!("new.{}.{nonce}", std::process::id()));
+            let result = (|| {
+                let mut file = fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&temporary)?;
+                file.write_all(TEMPLATE.as_bytes())?;
+                file.sync_all()?;
+                fs::hard_link(&temporary, path)
+            })();
+            let _ = fs::remove_file(&temporary);
+            match result {
+                Ok(()) => Config::parse(TEMPLATE),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Config::parse(
+                    &fs::read_to_string(path)
+                        .map_err(|error| format!("Cannot read {}: {error}", path.display()))?,
+                ),
+                Err(error) => Err(format!("Cannot write {}: {error}", path.display())),
+            }
         }
         Err(error) => Err(format!("Cannot read {}: {error}", path.display())),
     }
@@ -232,6 +261,14 @@ mod tests {
         assert!(!server("localhost", 2222).is_local());
         assert!(!server("192.0.2.1", 22).is_local());
         assert_eq!(server("192.0.2.1", 22).label(), "ubuntu@192.0.2.1");
+        let first = server("192.0.2.1", 22);
+        let mut changed = first.clone();
+        changed.port = 2222;
+        assert_eq!(changed.label(), first.label());
+        assert_ne!(changed.identity(), first.identity());
+        changed = first.clone();
+        changed.key = Some("~/.ssh/another".into());
+        assert_ne!(changed.identity(), first.identity());
     }
 
     #[test]
