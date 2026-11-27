@@ -263,7 +263,9 @@ pub unsafe extern "C" fn runberth_app_event(kind: *const c_char, value: *const c
                 // The plan leads to a question, not a result.
                 Ok((config, plan)) => {
                     activity.dismiss();
-                    show_plan(config.server().expect("validated server"), &plan, false);
+                    let server = config.server().expect("validated server");
+                    show_plan(server, &plan, false);
+                    activity::clear_uncertain("cleanup", &server.label());
                 }
                 Err(error) => activity.finish(false, &format!("Couldn't read the cleanup plan: {error}")),
             });
@@ -737,6 +739,12 @@ fn report_unfinished() {
     } else {
         unfinished.target.clone()
     };
+    let kind = if unfinished.key == "cleanup" || unfinished.title.starts_with("Removing Runberth") {
+        "cleanup"
+    } else {
+        "install"
+    };
+    activity::mark_uncertain(kind, &target);
     let result = format!(
         "{} was interrupted: Runberth quit before it ended. Test Connection shows {target}'s state; check it before trying again",
         unfinished.title
@@ -815,10 +823,16 @@ fn cleanup_server(activity: activity::Handle, config: &config::Config) {
         if let Ok(mut removed) = REMOVED.lock() {
             *removed = server;
         }
+    } else if let Some(server) = config.server() {
+        activity::mark_uncertain("cleanup", &server.label());
     }
     let (ok, title, body) = match result {
         Ok(()) => (true, "Removed Runberth from the server".to_owned(), String::new()),
-        Err(error) => (false, "Couldn't remove Runberth".to_owned(), error),
+        Err(error) => (
+            false,
+            "Cleanup outcome needs checking".to_owned(),
+            format!("{error}. Test Connection and review a fresh cleanup plan before trying again"),
+        ),
     };
     announce(News::ended(ok), &title, &body, "");
     activity.finish(ok, &if ok { title } else { format!("{title}: {body}") });
@@ -834,21 +848,71 @@ fn install_in_app(args: &[String]) {
     let Some(activity) = activity::begin("install", change.title()) else {
         return;
     };
-    let result = run_self_streaming(args, |line| activity.step(line));
+    let target = config::load(&config::settings_path())
+        .and_then(|config| config.server().cloned().ok_or("No server set".to_owned()));
+    let target = match target {
+        Ok(target) => target,
+        Err(error) => return finish_install(activity, change, Err(error), None),
+    };
+    let pinned = match serde_json::to_string(&target) {
+        Ok(pinned) => pinned,
+        Err(error) => return finish_install(activity, change, Err(error.to_string()), None),
+    };
+    let result = run_self_streaming(args, &pinned, |line| activity.step(line));
     match result {
-        Err(output) if needs_password(&output) => {
+        Err(output)
+            if needs_password(&output)
+                && output.contains("[5/7] Installing Runberth")
+                && !output.contains("[6/7]") =>
+        {
             activity.step("sudo asks for the server's password: continue in Terminal");
-            let result = crate::terminal::run(args);
-            finish_install(activity, change, result);
+            let result = crate::terminal::run(args, &pinned);
+            finish_install(activity, change, result, Some(&target));
         }
-        result => finish_install(activity, change, result.map_err(|output| last_line(&output))),
+        result => finish_install(
+            activity,
+            change,
+            result.map_err(|output| last_line(&output)),
+            Some(&target),
+        ),
     }
     wake(Wake::Refresh);
 }
 
-fn finish_install(activity: activity::Handle, change: Change, result: Result<(), String>) {
+fn finish_install(
+    activity: activity::Handle,
+    change: Change,
+    result: Result<(), String>,
+    target: Option<&config::Server>,
+) {
+    let result = result.and_then(|()| {
+        let target = target.ok_or("The server target was not captured".to_owned())?;
+        match server::check(target) {
+            Ok(status) if status.version == env!("CARGO_PKG_VERSION") => Ok(()),
+            Ok(status) => Err(format!(
+                "The command ended, but {} reports Runberth {}; expected {}. Check the server before trying again",
+                target.label(), status.version, env!("CARGO_PKG_VERSION")
+            )),
+            Err(error) => Err(format!(
+                "The command ended, but its result on {} could not be verified: {error:?}. Check the server before trying again",
+                target.label()
+            )),
+        }
+    });
+    if let Some(target) = target {
+        if result.is_ok() {
+            activity::clear_uncertain("install", &target.label());
+        } else {
+            activity::mark_uncertain("install", &target.label());
+        }
+    }
     let (ok, title, body) = match result {
         Ok(()) => (true, change.done().to_owned(), String::new()),
+        Err(error) if target.is_some() => (
+            false,
+            "Server change needs verification".to_owned(),
+            format!("{error}. Test Connection before trying again"),
+        ),
         Err(error) => (false, change.failed().to_owned(), error),
     };
     announce(News::ended(ok), &title, &body, "");
@@ -875,7 +939,7 @@ fn last_line(output: &str) -> String {
 
 /// Runs this app's own `runberth ARGS...` with no terminal, passing each
 /// line of its output and errors to `line`; the whole output on failure.
-fn run_self_streaming(args: &[String], mut line: impl FnMut(&str)) -> Result<(), String> {
+fn run_self_streaming(args: &[String], target: &str, mut line: impl FnMut(&str)) -> Result<(), String> {
     let executable = std::env::current_exe().map_err(|error| error.to_string())?;
     // One stream, in order: errors are steps' last words.
     let mut child = Command::new("/bin/sh")
@@ -883,6 +947,7 @@ fn run_self_streaming(args: &[String], mut line: impl FnMut(&str)) -> Result<(),
         .arg(r#"exec "$0" "$@" 2>&1"#)
         .arg(&executable)
         .args(args)
+        .env(install::TARGET_ENV, target)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .spawn()
@@ -1005,6 +1070,7 @@ fn test_connection() {
         }
         match server::check(&server) {
             Ok(status) => {
+                activity::clear_uncertain("install", &server.label());
                 let repos = status.runners.as_ref().map_or(0, Vec::len);
                 let noun = if repos == 1 { "repository" } else { "repositories" };
                 activity.finish(
@@ -1015,6 +1081,7 @@ fn test_connection() {
             // SSH worked: the connection is fine, and the next step is to
             // install Runberth, not to fix anything.
             Err(server::Fault::NotInstalled) => {
+                activity::clear_uncertain("install", &server.label());
                 activity.notice("Connected: Runberth is not installed; choose Install Runberth…");
             }
             Err(server::Fault::Unreachable(reason)) => {

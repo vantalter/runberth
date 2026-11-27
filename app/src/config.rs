@@ -20,7 +20,7 @@ const TEMPLATE: &str = r#"{
 }
 "#;
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, serde::Serialize, PartialEq, Eq)]
 pub struct Server {
     #[serde(default)]
     pub host: String,

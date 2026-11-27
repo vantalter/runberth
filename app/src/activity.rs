@@ -196,11 +196,12 @@ impl Activities {
         // One change to the server at a time: a second would race the first
         // on the same host, so it ends at once, saying what it waits for.
         if let Some(blocker) = changes(key).then(|| self.change_running()).flatten() {
-            let refused = format!(
-                "Couldn't start {}: {} is still running",
-                lowercase_first(title),
+            let reason = if blocker.contains("needs verification") {
                 blocker
-            );
+            } else {
+                format!("{blocker} is still running")
+            };
+            let refused = format!("Couldn't start {}: {reason}", lowercase_first(title));
             let id = self.begin_unchecked(key, title, repo, verb, now);
             self.finish(id, false, &refused, now);
             return None;
@@ -214,6 +215,7 @@ impl Activities {
             .iter()
             .find(|activity| activity.running() && changes(&activity.key))
             .map(|activity| activity.title.clone())
+            .or_else(uncertain_change)
     }
 
     fn begin_unchecked(&mut self, key: &str, title: &str, repo: Option<&str>, verb: &str, now: i64) -> u64 {
@@ -374,6 +376,8 @@ impl Handle {
 /// leaving the server's state unknown or starting it again.
 #[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Unfinished {
+    #[serde(default)]
+    pub key: String,
     pub title: String,
     pub target: String,
     pub started: i64,
@@ -383,11 +387,75 @@ fn unfinished_path() -> std::path::PathBuf {
     crate::config::config_dir().join("unfinished-change.json")
 }
 
+fn uncertain_path() -> std::path::PathBuf {
+    crate::config::config_dir().join("unverified-change")
+}
+
+static UNCERTAIN_IN_MEMORY: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+fn uncertain_change() -> Option<String> {
+    let saved = UNCERTAIN_IN_MEMORY
+        .lock()
+        .ok()
+        .and_then(|current| current.clone())
+        .or_else(|| std::fs::read_to_string(uncertain_path()).ok())?;
+    let (kind, target) = saved.split_once('\n')?;
+    let recovery = if kind == "cleanup" {
+        "review a fresh cleanup plan before trying again"
+    } else {
+        "use Test Connection before trying again"
+    };
+    Some(format!(
+        "an earlier change on {target} needs verification; {recovery}"
+    ))
+}
+
+pub fn mark_uncertain(kind: &str, target: &str) {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = uncertain_path();
+    let _ = std::fs::create_dir_all(path.parent().expect("a settings folder"));
+    let saved = format!("{kind}\n{target}");
+    if let Ok(mut current) = UNCERTAIN_IN_MEMORY.lock() {
+        *current = Some(saved.clone());
+    }
+    let temporary = path.with_extension(format!("tmp.{}", std::process::id()));
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&temporary)
+    {
+        if file.write_all(saved.as_bytes()).is_ok() && file.sync_all().is_ok() {
+            let _ = std::fs::rename(&temporary, &path);
+        }
+    }
+    changed();
+}
+
+pub fn clear_uncertain(kind: &str, target: &str) {
+    let expected = format!("{kind}\n{target}");
+    let current = UNCERTAIN_IN_MEMORY
+        .lock()
+        .ok()
+        .and_then(|value| value.clone())
+        .or_else(|| std::fs::read_to_string(uncertain_path()).ok());
+    if current.as_deref() == Some(expected.as_str()) {
+        if let Ok(mut value) = UNCERTAIN_IN_MEMORY.lock() {
+            *value = None;
+        }
+        let _ = std::fs::remove_file(uncertain_path());
+        changed();
+    }
+}
+
 /// Notes the change that starts, readable only by you.
 fn note_change(activity: &Activity) {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     let note = Unfinished {
+        key: activity.key.clone(),
         title: activity.title.clone(),
         target: activity.target.clone(),
         started: activity.started,

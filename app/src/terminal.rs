@@ -3,7 +3,10 @@ use std::fs;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+static NEXT_SESSION: AtomicU64 = AtomicU64::new(0);
 
 struct Session(PathBuf);
 impl Session {
@@ -12,7 +15,11 @@ impl Session {
             .duration_since(UNIX_EPOCH)
             .map_err(|e| e.to_string())?
             .as_nanos();
-        let path = std::env::temp_dir().join(format!("runberth-terminal-{}-{nonce}", std::process::id()));
+        let sequence = NEXT_SESSION.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "runberth-terminal-{}-{nonce}-{sequence}",
+            std::process::id()
+        ));
         fs::DirBuilder::new()
             .mode(0o700)
             .create(&path)
@@ -94,13 +101,14 @@ fn outcome(directory: &Path) -> Option<Result<(), String>> {
     None
 }
 
-pub fn run(args: &[String]) -> Result<(), String> {
+pub fn run(args: &[String], target: &str) -> Result<(), String> {
     let session = Session::new()?;
     let executable = std::env::current_exe().map_err(|e| e.to_string())?;
     let command = std::iter::once(quote(&executable.display().to_string()))
         .chain(args.iter().map(|arg| quote(arg)))
         .collect::<Vec<_>>()
         .join(" ");
+    let command = format!("{}={} {command}", crate::install::TARGET_ENV, quote(target));
     let path = session.0.join("run.command");
     fs::write(&path, script(&session.0, &command)).map_err(|e| e.to_string())?;
     fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())?;
