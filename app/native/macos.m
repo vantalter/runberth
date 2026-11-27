@@ -1086,6 +1086,9 @@ static NSScrollView *readingView(CGFloat height) {
 /* The rows that only Sparkle can fill: the check interval and last check. */
 @property NSArray<NSGridRow *> *sparkleRows;
 @property NSTextField *tokenState, *loginNote, *version, *settingsPath;
+/* Under the token field while a token command overrides the stored token. */
+@property NSTextField *tokenSource;
+@property BOOL tokenStored;
 /* Install Runberth… on a server without Runberth, Update Server… on one
  * with it; see refreshServer. */
 @property NSButton *installButton;
@@ -1254,10 +1257,6 @@ static NSScrollView *readingView(CGFloat height) {
     button.enabled = YES;
     return panel;
 }
-/* Stands in for a stored token in the token field, which shows it as dots;
- * a GitHub token never contains "•", so typing or pasting replaces it. */
-static NSString *const StoredTokenMask = @"••••••••••••••••••••";
-
 - (NSView *)github {
     self.token = [[NSSecureTextField alloc] init];
     self.token.placeholderString = @"github_pat_… or ghp_…";
@@ -1269,15 +1268,24 @@ static NSString *const StoredTokenMask = @"••••••••••••�
     self.removeTokenButton = pushButton(@"Remove Token", self, @selector(removeToken:));
     self.removeTokenButton.enabled = NO;
     NSTextField *tokenNote = noteLabel();
-    tokenNote.stringValue = @"Showing runs needs Actions: Read. Connecting and disconnecting repositories "
-                            @"also needs Administration: Read and write, and Contents: Read. A classic "
-                            @"token with the repo scope covers both. It is kept in your login keychain.";
+    tokenNote.stringValue = @"Needs Actions: Read for runs, plus Administration: Read and write and "
+                            @"Contents: Read to connect repositories. Kept in your login keychain.";
+    NSButton *learnMore = [NSButton buttonWithTitle:@"Learn More…" target:self action:@selector(openTokenHelp:)];
+    learnMore.bordered = NO;
+    learnMore.font = [NSFont systemFontOfSize:NSFont.smallSystemFontSize];
+    learnMore.contentTintColor = NSColor.linkColor;
+    // Which token the app uses, when the command overrides a stored one.
+    self.tokenSource = noteLabel();
+    self.tokenSource.hidden = YES;
     self.tokenCommand = textField(@"gh auth token --user NAME", 260, self);
     NSTextField *commandNote = noteLabel();
     commandNote.stringValue = @"Optional. When set, the app runs this command for the token instead of "
                               @"reading the keychain.";
+    NSStackView *notes = column(@[ tokenNote, learnMore ]);
+    notes.spacing = 0;
     return form(@[
-        @[ @"Token:", column(@[ row(@[ self.token, self.saveTokenButton ]), self.tokenState, tokenNote ]) ],
+        @[ @"Token:", column(@[ row(@[ self.token, self.saveTokenButton ]), self.tokenState, self.tokenSource,
+                                notes ]) ],
         @[ @"", row(@[ pushButton(@"Create a Token…", self, @selector(createToken:)), self.removeTokenButton ]) ],
         NSNull.null,
         @[ @"Token command:", column(@[ self.tokenCommand, commandNote ]) ],
@@ -1298,13 +1306,17 @@ static NSString *const StoredTokenMask = @"••••••••••••�
     // Selectable, so the path can be copied.
     self.settingsPath = noteLabel();
     self.settingsPath.selectable = YES;
+    self.settingsPath.lineBreakMode = NSLineBreakByTruncatingMiddle;
+    self.settingsPath.maximumNumberOfLines = 1;
+    NSButton *reveal = pushButton(@"Show in Finder", self, @selector(revealFile:));
     return form(@[
         @[ @"Refresh every:", row(@[ self.interval, [NSTextField labelWithString:@"seconds"] ]) ],
         @[ @"Notifications:", [self notificationPermission] ],
         @[ @"Startup:", column(@[ self.loginBox, self.loginNote ]) ],
         @[ @"Command line:", [self commandLineTool] ],
         NSNull.null,
-        @[ @"Settings file:", column(@[ pushButton(@"Open settings.json", self, @selector(openFile:)), self.settingsPath ]) ],
+        @[ @"Settings file:", column(@[ row(@[ pushButton(@"Open settings.json", self, @selector(openFile:)), reveal ]),
+                                        self.settingsPath ]) ],
     ]);
 }
 - (id)updater {
@@ -1324,13 +1336,16 @@ static NSString *const StoredTokenMask = @"••••••••••••�
     self.lastChecked = [NSTextField labelWithString:@""];
     self.checkNow = pushButton(@"Check Now…", self, @selector(checkNow:));
     self.version = [NSTextField labelWithString:@""];
+    // This tab updates the app; the server has its own.
+    NSTextField *serverNote = noteLabel();
+    serverNote.stringValue = @"This app's version. Update Server… in the Server tab updates the server.";
     NSGridView *grid = form(@[
-        @[ @"Software Update:", self.updatesBox ],
+        @[ @"App updates:", self.updatesBox ],
         @[ @"", self.checkInterval ],
         @[ @"Last checked:", self.lastChecked ],
         @[ @"", self.checkNow ],
         NSNull.null,
-        @[ @"Version:", self.version ],
+        @[ @"Version:", column(@[ self.version, serverNote ]) ],
     ]);
     // Without Sparkle, the app checks daily and keeps no check history.
     self.sparkleRows = @[ [grid rowAtIndex:1], [grid rowAtIndex:2] ];
@@ -1388,8 +1403,11 @@ static NSString *const StoredTokenMask = @"••••••••••••�
     // A problem goes to GitHub's bug report form, prefilled by the app.
     NSBox *line = [[NSBox alloc] init];
     line.boxType = NSBoxSeparator;
-    NSTextField *problem = [NSTextField labelWithString:@"Something not working?"];
-    NSStackView *report = row(@[ problem, pushButton(@"Report a Problem…", self, @selector(reportProblem:)) ]);
+    NSTextField *problem = [NSTextField labelWithString:@"Need help?"];
+    NSStackView *report = row(@[
+        problem, pushButton(@"Documentation…", self, @selector(openDocumentation:)),
+        pushButton(@"Report a Problem…", self, @selector(reportProblem:))
+    ]);
     report.alignment = NSLayoutAttributeCenterY;
     NSStackView *stack = column(@[ free, ask, choices, line, report ]);
     stack.spacing = 16;
@@ -1398,6 +1416,10 @@ static NSString *const StoredTokenMask = @"••••••••••••�
     [choices.widthAnchor constraintEqualToConstant:380].active = YES;
     [line.widthAnchor constraintEqualToConstant:400].active = YES;
     return stack;
+}
+- (void)openDocumentation:(id)sender {
+    [NSWorkspace.sharedWorkspace
+        openURL:[NSURL URLWithString:@"https://github.com/vantalter/runberth/blob/main/docs/desktop-app.md"]];
 }
 - (void)reportProblem:(id)sender {
     emit(@"report", @"");
@@ -1766,6 +1788,7 @@ static NSString *shellQuoted(NSString *path) {
         self.version.stringValue = [NSString stringWithFormat:@"%@", state[@"version"]];
         // With the home folder as ~, as people write it.
         self.settingsPath.stringValue = [state[@"path"] ?: @"" stringByAbbreviatingWithTildeInPath];
+        self.settingsPath.toolTip = state[@"path"];
     }
     [self refreshNotificationPermission];
     [self refreshCommandLineTool];
@@ -2014,6 +2037,8 @@ static NSString *shellQuoted(NSString *path) {
                   : login == 2 ? @"Approve Runberth in System Settings > General > Login Items."
                                : @"",
                   YES);
+        // Nothing to say takes no room.
+        self.loginNote.hidden = login == 0 || login == 1;
     }
 }
 - (NSString *)formJSON {
@@ -2037,18 +2062,11 @@ static NSString *shellQuoted(NSString *path) {
 }
 - (void)controlTextDidChange:(NSNotification *)notification {
     if (notification.object == self.token) {
-        // Typing over the stored token's dots starts a new token.
-        NSString *typed = [self.token.stringValue stringByReplacingOccurrencesOfString:@"•" withString:@""];
-        if (![typed isEqualToString:self.token.stringValue]) {
-            NSText *editor = self.token.currentEditor;
-            if (editor)
-                editor.string = typed;
-            else
-                self.token.stringValue = typed;
-        }
-        self.saveTokenButton.enabled = typed.length > 0;
+        self.saveTokenButton.enabled = self.token.stringValue.length > 0;
         return;
     }
+    if (notification.object == self.tokenCommand)
+        [self showTokenSource];
     [self.saveTimer invalidate];
     self.saveTimer = [NSTimer scheduledTimerWithTimeInterval:0.6
                                                      repeats:NO
@@ -2089,25 +2107,51 @@ static NSString *shellQuoted(NSString *path) {
 }
 /* Dots in the token field while a token is stored, unless a new one is
  * being typed, and Remove only when there is something to remove. */
+/* The field stays empty: a stored token is never read back to show, only
+ * named in the placeholder, and typing or pasting a new one replaces it on
+ * Save. An empty field never removes it. */
 - (void)showStoredToken:(BOOL)stored {
-    NSString *value = self.token.stringValue;
-    BOOL typing = value.length && ![value isEqualToString:StoredTokenMask];
-    if (!typing) {
-        if (self.token.currentEditor)
-            [self.window makeFirstResponder:nil];
-        self.token.stringValue = stored ? StoredTokenMask : @"";
-    }
-    self.saveTokenButton.enabled = typing;
+    if (!self.token.stringValue.length || !self.token.currentEditor)
+        self.token.stringValue = @"";
+    self.token.placeholderString = stored ? @"Stored in your keychain" : @"github_pat_… or ghp_…";
+    self.token.toolTip = stored ? @"Paste a new token and choose Save to replace the stored one" : nil;
+    self.saveTokenButton.enabled = self.token.stringValue.length > 0;
     self.removeTokenButton.enabled = stored;
+    self.tokenStored = stored;
+    [self showTokenSource];
 }
-/* Leaving the field empty keeps the stored token, so its dots come back. */
-- (void)controlTextDidEndEditing:(NSNotification *)notification {
-    if (notification.object == self.token && !self.token.stringValue.length && self.removeTokenButton.enabled)
-        self.token.stringValue = StoredTokenMask;
+/* A token command overrides the stored token: say so, so removing or
+ * replacing the stored one is not mistaken for changing the one in use. */
+- (void)showTokenSource {
+    BOOL command = [self.tokenCommand.stringValue
+                       stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet]
+                       .length > 0;
+    self.tokenSource.stringValue = @"The token command below is in use; the stored token is not.";
+    self.tokenSource.hidden = !(command && self.tokenStored);
 }
+- (void)openTokenHelp:(id)sender {
+    [NSWorkspace.sharedWorkspace
+        openURL:[NSURL URLWithString:@"https://github.com/vantalter/runberth/blob/main/docs/desktop-app.md#requirements"]];
+}
+/* Asks first: monitoring and repository actions stop without a token. */
 - (void)removeToken:(id)sender {
-    self.removeTokenButton.enabled = NO;
-    emit(@"token-remove", @"");
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.messageText = @"Remove the stored GitHub token?";
+    alert.informativeText = @"Runberth stops showing runs and can't connect or disconnect repositories until "
+                            @"you store a token again. This doesn't revoke the token on GitHub or remove any "
+                            @"runner.";
+    NSButton *remove = [alert addButtonWithTitle:@"Remove Token"];
+    remove.hasDestructiveAction = YES;
+    remove.keyEquivalent = @"";
+    NSButton *cancel = [alert addButtonWithTitle:@"Cancel"];
+    cancel.keyEquivalent = @"\r";
+    [alert beginSheetModalForWindow:self.window
+                  completionHandler:^(NSModalResponse response) {
+                    if (response != NSAlertFirstButtonReturn)
+                        return;
+                    self.removeTokenButton.enabled = NO;
+                    emit(@"token-remove", @"");
+                  }];
 }
 - (void)createToken:(id)sender {
     [NSWorkspace.sharedWorkspace
@@ -2122,6 +2166,11 @@ static NSString *shellQuoted(NSString *path) {
 - (void)openFile:(id)sender {
     [self save];
     emit(@"settings-file", @"");
+}
+- (void)revealFile:(id)sender {
+    NSString *path = self.settingsPath.toolTip;
+    if (path.length)
+        [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[ [NSURL fileURLWithPath:path] ]];
 }
 @end
 

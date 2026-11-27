@@ -33,10 +33,11 @@ To start the app with your session, turn on **Launch at Login** in Settings > Ge
 
 Choose **Settings…** in the menu. Opening Runberth again while it runs also shows Settings.
 
-1. **Server:** enter the host, the SSH user, and the port, and choose the private key, as for `scripts/install-vps.sh`. Without a key, ssh uses your agent and `~/.ssh/config`. The server's host key must already be in `~/.ssh/known_hosts`: connect once with `ssh` first. Choose **Test Connection** to check: it shows the server's Runberth version and how many repositories are connected, or what went wrong.
-2. **GitHub:** paste a token and choose **Save**. The app keeps it in your login keychain, never in a file. **Create a Token…** opens GitHub's token page. Instead of a stored token, the app can run a **token command** that prints one, such as `gh auth token --user NAME`.
-3. **General:** how often the app refreshes, which finished runs it announces (all, failed only, or none), and Launch at Login.
-4. **Updates:** automatic update checks and how often they run, when the app last checked, and **Check Now…**. **Donate** links to Ko-fi.
+1. **Server:** enter the host, the SSH user, and the port, and choose the private key, as for `scripts/install-vps.sh`. Without a key, ssh uses your agent and `~/.ssh/config`; the **?** beside the field says more. The server's host key must already be in `~/.ssh/known_hosts`: connect once with `ssh` first. Under **Test Connection** a line says what the app knows about the server, and the test's result: the server's Runberth version and how many repositories are connected, that it has no Runberth yet, or what went wrong.
+2. **GitHub:** paste a token and choose **Save**. The app keeps it in your login keychain, never in a file, and never shows it again: the field stays empty, saying a token is stored, and a new one pasted there replaces it. The line under it says which GitHub account the token belongs to. **Learn More…** lists the permissions it needs, **Create a Token…** opens GitHub's token page, and **Remove Token** asks first, as runs and repository actions stop without a token; it doesn't revoke the token on GitHub. Instead of a stored token, the app can run a **token command** that prints one, such as `gh auth token --user NAME`; while one is set, the tab says the stored token is not in use.
+3. **General:** how often the app refreshes, which finished runs it announces (all, failed only, or none), Launch at Login, the `runberth` command, and the settings file, with **Show in Finder**.
+4. **Updates:** automatic update checks for this app and how often they run, when it last checked, and **Check Now…**. The server updates separately, with **Update Server…** in the Server tab.
+5. **Support:** **Star on GitHub** and **Buy a Coffee** for Ko-fi, **Documentation…**, and **Report a Problem…**.
 
 The window edits the settings file below, which stays the single source of truth; **Open settings.json** opens it.
 
