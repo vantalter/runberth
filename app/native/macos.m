@@ -2042,7 +2042,10 @@ static NSString *shellQuoted(NSString *path) {
                 [self refreshServer];
             }
           }];
-    [sheet makeFirstResponder:cancel];
+    // Cancel is the default button, drawn in the accent colour as macOS
+    // draws one: Return chooses it. Not focused as well, which would draw a
+    // focus ring in place of the colour.
+    sheet.defaultButtonCell = cancel.cell;
 }
 - (void)toggleRawPlan:(NSButton *)sender {
     BOOL open = sender == self.rawPlanDisclosure ? sender.state == NSControlStateValueOn
