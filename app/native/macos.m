@@ -217,14 +217,31 @@ static NSTextField *statusLine(CGFloat width) {
     return label;
 }
 
-/* The app's signal colours: red (#FA9891) for destructive buttons,
- * warnings, errors, and failed work. */
-static NSColor *appRed(void) {
-    return [NSColor colorWithSRGBRed:250 / 255.0 green:152 / 255.0 blue:145 / 255.0 alpha:1];
+/* The app's state colours, one shade for light mode and one for dark, each
+ * readable as text and icons on the window's background: green for work
+ * that ended well, red for errors, failures, and destructive actions, and
+ * amber for warnings and advice. */
+static NSColor *adaptiveColor(unsigned light, unsigned dark) {
+    return [NSColor colorWithName:nil
+                  dynamicProvider:^NSColor *(NSAppearance *appearance) {
+                    BOOL isDark = [appearance bestMatchFromAppearancesWithNames:@[
+                        NSAppearanceNameAqua, NSAppearanceNameDarkAqua
+                    ]] == NSAppearanceNameDarkAqua;
+                    unsigned rgb = isDark ? dark : light;
+                    return [NSColor colorWithSRGBRed:(rgb >> 16 & 0xff) / 255.0
+                                               green:(rgb >> 8 & 0xff) / 255.0
+                                                blue:(rgb & 0xff) / 255.0
+                                               alpha:1];
+                  }];
 }
-/* Green (#ADE392) for work that ended well and output still arriving. */
-static NSColor *successGreen(void) {
-    return [NSColor colorWithSRGBRed:173 / 255.0 green:227 / 255.0 blue:146 / 255.0 alpha:1];
+static NSColor *successColor(void) {
+    return adaptiveColor(0x176B37, 0x8BDF9C);
+}
+static NSColor *errorColor(void) {
+    return adaptiveColor(0xA51D24, 0xFF9B96);
+}
+static NSColor *warningColor(void) {
+    return adaptiveColor(0x85500A, 0xFFD080);
 }
 
 static void setStatus(NSTextField *label, NSString *text, BOOL ok) {
@@ -237,7 +254,7 @@ static void setStatus(NSTextField *label, NSString *text, BOOL ok) {
     // A space keeps the line's height while it is empty.
     label.stringValue = text.length ? text : @" ";
     label.toolTip = text.length ? text : nil;
-    label.textColor = ok ? NSColor.secondaryLabelColor : appRed();
+    label.textColor = ok ? NSColor.secondaryLabelColor : errorColor();
 }
 
 /* The Activity window: an entry for each piece of work, running or
@@ -273,18 +290,6 @@ static NSBox *ruleLine(void) {
     return line;
 }
 
-/* Advice in the output, as `Recommendation: …`: amber, darker in light mode
- * so it reads on the log's grey. */
-static NSColor *adviceColor(void) {
-    return [NSColor colorWithName:nil
-                  dynamicProvider:^NSColor *(NSAppearance *appearance) {
-                    BOOL dark = [appearance bestMatchFromAppearancesWithNames:@[
-                        NSAppearanceNameAqua, NSAppearanceNameDarkAqua
-                    ]] == NSAppearanceNameDarkAqua;
-                    return dark ? NSColor.systemOrangeColor
-                                : [NSColor colorWithSRGBRed:160 / 255.0 green:100 / 255.0 blue:20 / 255.0 alpha:1];
-                  }];
-}
 
 /* A thin turning ring, the spinner of work under way. It holds still with
  * Reduce Motion on. */
@@ -410,8 +415,9 @@ static NSString *shortTitle(NSString *title) {
 /* When it started, ended, and last printed, in seconds since the epoch;
  * ended is nil while it runs, and the timer ticks on its own. */
 @property NSNumber *started, *ended, *heard;
-/* How the work ended, for the footer's dot. */
-@property BOOL succeeded;
+/* How the work ended, for the footer's dot: succeeded, or ended with a
+ * next step to take, which is neither a success nor an error. */
+@property BOOL succeeded, notice;
 /* The activity it shows, to restyle the log when its text size changes. */
 @property NSDictionary *activity;
 /* Called when the entry's height changes, so the window fits it. */
@@ -622,12 +628,12 @@ static NSString *shortTitle(NSString *title) {
     NSString *status;
     if (self.ended) {
         status = self.succeeded ? @"Completed" : @"Failed";
-        dot = self.succeeded ? successGreen() : appRed();
+        dot = self.notice ? NSColor.tertiaryLabelColor : self.succeeded ? successColor() : errorColor();
     } else if (!self.heard) {
         status = @"Waiting for output";
     } else if (now - self.heard.longValue < 5) {
         status = @"Receiving output";
-        dot = successGreen();
+        dot = successColor();
     } else {
         // Quiet is not failure: a long package install prints little.
         status = [NSString stringWithFormat:@"No new output for %@", elapsedClock(now - self.heard.longValue)];
@@ -673,12 +679,12 @@ static NSString *shortTitle(NSString *title) {
             else
                 color = NSColor.secondaryLabelColor;
         } else if ([lower hasPrefix:@"warning"]) {
-            color = adviceColor();
+            color = warningColor();
             weight = NSFontWeightMedium;
         } else if ([line hasPrefix:@"Recommendation"]) {
-            color = adviceColor();
+            color = warningColor();
         } else if ([lower hasPrefix:@"error"] || [line hasPrefix:@"✗"]) {
-            color = appRed();
+            color = errorColor();
         }
         NSString *piece = [NSString stringWithFormat:@"%@%@", text.length ? @"\n" : @"", line];
         [text appendAttributedString:[[NSAttributedString alloc]
@@ -695,7 +701,9 @@ static NSString *shortTitle(NSString *title) {
                                          initWithString:piece
                                              attributes:@{
                                                  NSFontAttributeName : [NSFont monospacedSystemFontOfSize:size weight:NSFontWeightSemibold],
-                                                 NSForegroundColorAttributeName : ok ? successGreen() : appRed(),
+                                                 NSForegroundColorAttributeName : self.notice ? NSColor.labelColor
+                                                                                 : ok      ? successColor()
+                                                                                           : errorColor(),
                                                  NSParagraphStyleAttributeName : plain,
                                              }]];
     }
@@ -712,6 +720,8 @@ static NSString *shortTitle(NSString *title) {
     BOOL running = [activity[@"running"] boolValue];
     BOOL ok = [activity[@"ok"] boolValue];
     self.succeeded = ok;
+    BOOL notice = [activity[@"notice"] boolValue];
+    self.notice = notice;
     NSArray *progress = [activity[@"progress"] isKindOfClass:NSArray.class] ? activity[@"progress"] : nil;
 
     // Running: what it does. Ended: how, with the detail beneath, from a
@@ -742,9 +752,12 @@ static NSString *shortTitle(NSString *title) {
     self.spinner.spinning = running;
     self.icon.hidden = running;
     if (!running) {
-        self.icon.image = [NSImage imageWithSystemSymbolName:ok ? @"checkmark.circle.fill" : @"xmark.circle.fill"
-                                    accessibilityDescription:ok ? @"Done" : @"Failed"];
-        self.icon.contentTintColor = ok ? successGreen() : appRed();
+        // A notice, as a reachable server without Runberth, is information
+        // with a next step: neither a check nor a cross.
+        NSString *symbol = notice ? @"info.circle.fill" : ok ? @"checkmark.circle.fill" : @"xmark.circle.fill";
+        self.icon.image = [NSImage imageWithSystemSymbolName:symbol
+                                    accessibilityDescription:notice ? @"Information" : ok ? @"Done" : @"Failed"];
+        self.icon.contentTintColor = notice ? NSColor.controlAccentColor : ok ? successColor() : errorColor();
     }
 
     // The steps finished fill the bar: on the third of seven, two sevenths,
@@ -762,14 +775,15 @@ static NSString *shortTitle(NSString *title) {
         self.stepCount.stringValue = [NSString stringWithFormat:@"Step %@ of %@", progress[0], progress[1]];
     } else {
         self.stepName.stringValue = reason;
-        self.stepName.textColor = ok ? NSColor.secondaryLabelColor : appRed();
+        self.stepName.textColor = ok ? NSColor.secondaryLabelColor : errorColor();
     }
     self.stepName.toolTip = self.stepName.stringValue.length ? self.stepName.stringValue : nil;
     self.progress.hidden = !stepped && reason.length == 0;
 
     // The log, kept at its newest line unless scrolled back to read.
     NSString *tail = activity[@"tail"] ?: @"";
-    NSString *ending = running ? @"" : [NSString stringWithFormat:@"%@ %@ · took %@", ok ? @"✓" : @"✗",
+    NSString *ending = running ? @"" : [NSString stringWithFormat:@"%@ %@ · took %@",
+                                                                   notice ? @"ⓘ" : ok ? @"✓" : @"✗",
                                                                    activity[@"result"] ?: @"", self.timer.stringValue];
     NSString *shown = [NSString stringWithFormat:@"%@\n%@\n%@", tail, ending, progress ?: @""];
     if (![self.shownOutput isEqualToString:shown]) {
@@ -987,10 +1001,10 @@ static ActivityWindow *activityWindow(void) {
     return shared;
 }
 
-/* Clean Up…, red with white text so it cannot pass for an ordinary
- * button, in a red panel. While cleanup is unavailable, as on a server
- * without Runberth, the button is the standard disabled one and the panel,
- * its icon, and its heading turn grey, so nothing faint stays red. */
+/* Clean Up…, a native destructive button, in a red-edged panel. While
+ * cleanup is unavailable, as on a server without Runberth, the button is
+ * disabled and the panel, its icon, and its heading turn grey, so nothing
+ * faint stays red. */
 @interface CleanupButton : NSButton
 @property(weak) NSBox *panel;
 @property(weak) NSImageView *icon;
@@ -999,40 +1013,10 @@ static ActivityWindow *activityWindow(void) {
 @implementation CleanupButton
 - (void)setEnabled:(BOOL)enabled {
     [super setEnabled:enabled];
-    [self restyle];
-}
-/* An inactive window draws no button colour, so white text there would
- * vanish on the grey: the title is white only while the red shows. */
-- (void)viewDidMoveToWindow {
-    [super viewDidMoveToWindow];
-    [NSNotificationCenter.defaultCenter removeObserver:self];
-    if (!self.window)
-        return;
-    for (NSNotificationName name in @[ NSWindowDidBecomeKeyNotification, NSWindowDidResignKeyNotification ])
-        [NSNotificationCenter.defaultCenter addObserver:self
-                                               selector:@selector(windowChanged:)
-                                                   name:name
-                                                 object:self.window];
-    [self restyle];
-}
-- (void)windowChanged:(NSNotification *)notification {
-    [self restyle];
-}
-- (void)dealloc {
-    [NSNotificationCenter.defaultCenter removeObserver:self];
-}
-- (void)restyle {
-    BOOL enabled = self.enabled;
-    BOOL red = enabled && self.window.keyWindow;
     self.hasDestructiveAction = enabled;
-    self.bezelColor = enabled ? appRed() : nil;
-    NSDictionary *attributes = red ? @{NSForegroundColorAttributeName : NSColor.whiteColor,
-                                       NSFontAttributeName : self.font}
-                                   : @{NSFontAttributeName : self.font};
-    self.attributedTitle = [[NSAttributedString alloc] initWithString:@"Clean Up…" attributes:attributes];
-    NSColor *tint = enabled ? appRed() : NSColor.tertiaryLabelColor;
-    self.panel.fillColor = enabled ? [tint colorWithAlphaComponent:0.12] : NSColor.quaternaryLabelColor;
-    self.panel.borderColor = enabled ? [tint colorWithAlphaComponent:0.5] : NSColor.separatorColor;
+    NSColor *tint = enabled ? errorColor() : NSColor.tertiaryLabelColor;
+    self.panel.fillColor = enabled ? [tint colorWithAlphaComponent:0.07] : NSColor.quaternaryLabelColor;
+    self.panel.borderColor = enabled ? [tint colorWithAlphaComponent:0.35] : NSColor.separatorColor;
     self.icon.contentTintColor = tint;
     self.heading.textColor = enabled ? NSColor.labelColor : NSColor.secondaryLabelColor;
 }
@@ -1125,7 +1109,7 @@ static ActivityWindow *activityWindow(void) {
                                      accessibilityDescription:@"Warning"]];
     icon.symbolConfiguration = [NSImageSymbolConfiguration configurationWithPointSize:17
                                                                                weight:NSFontWeightSemibold];
-    icon.contentTintColor = appRed();
+    icon.contentTintColor = errorColor();
     NSTextField *warning = [NSTextField labelWithString:@"Warning: This action is destructive."];
     warning.font = [NSFont systemFontOfSize:NSFont.systemFontSize weight:NSFontWeightSemibold];
     NSStackView *heading = row(@[ icon, warning ]);
@@ -1611,7 +1595,7 @@ static NSString *shellQuoted(NSString *path) {
                                      accessibilityDescription:@"Warning"]];
     icon.symbolConfiguration = [NSImageSymbolConfiguration configurationWithPointSize:28
                                                                                weight:NSFontWeightSemibold];
-    icon.contentTintColor = appRed();
+    icon.contentTintColor = errorColor();
     NSTextField *title = [NSTextField labelWithString:@"Remove Runberth from the server?"];
     title.font = [NSFont systemFontOfSize:17 weight:NSFontWeightBold];
     NSStackView *heading = row(@[ icon, title ]);
@@ -1634,17 +1618,13 @@ static NSString *shellQuoted(NSString *path) {
     text.textContainerInset = NSMakeSize(4, 6);
 
     // Side by side at the right: Cancel, which Escape chooses, and Remove
-    // Everything in red, which Return never chooses.
+    // Everything, a destructive button, which Return never chooses.
     NSButton *cancel = pushButton(@"Cancel", self, @selector(endCleanupSheet:));
     cancel.tag = NSModalResponseCancel;
     cancel.keyEquivalent = @"\033";
     NSButton *remove = pushButton(@"Remove Everything", self, @selector(endCleanupSheet:));
     remove.tag = NSModalResponseOK;
     remove.hasDestructiveAction = YES;
-    remove.bezelColor = appRed();
-    remove.attributedTitle = [[NSAttributedString alloc]
-        initWithString:remove.title
-            attributes:@{NSForegroundColorAttributeName : NSColor.whiteColor, NSFontAttributeName : remove.font}];
     NSView *gap = [[NSView alloc] init];
     [gap setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
     NSStackView *buttons = row(@[ gap, cancel, remove ]);

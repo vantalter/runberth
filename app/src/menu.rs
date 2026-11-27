@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use crate::activity::Activity;
 use crate::github::{Job, Run};
 use crate::runs::{epoch, failed, mark, outcome, short, span};
-use crate::server::{Runner, Status};
+use crate::server::{Fault, Runner, Status};
 use crate::updates;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -48,7 +48,7 @@ pub struct RepoView {
 pub struct View {
     /// "user@host", or None until the settings name a server.
     pub server_name: Option<String>,
-    pub server: Option<Result<Status, String>>,
+    pub server: Option<Result<Status, Fault>>,
     pub repos: Vec<RepoView>,
     pub errors: Vec<String>,
     /// Why job results cannot be read: no token, or one GitHub rejects.
@@ -356,19 +356,27 @@ pub fn build(view: &View) -> (Value, HashMap<u32, Action>) {
             };
             items.push(builder.info(format!("{mode} · {lock}")));
         }
-        (Some(name), Some(Err(error))) if view.removed || error == crate::server::NOT_INSTALLED => {
+        // Just cleaned up, or answering without Runberth: reachable, and
+        // ready for an install.
+        (Some(name), Some(Err(fault))) if view.removed || *fault == Fault::NotInstalled => {
             let state = if view.removed {
                 "Runberth removed"
             } else {
-                "Runberth not installed"
+                "connected · Runberth not installed"
             };
             items.push(builder.info(format!("{name} — {state}")));
             // Installing asks for options: Settings has them, and Linux,
             // without a Settings window, has the command.
             items.push(builder.info(INSTALL_HINT));
         }
-        (Some(name), Some(Err(error))) => {
+        (Some(_), Some(Err(Fault::NotInstalled))) => unreachable!("handled with a removed server"),
+        (Some(name), Some(Err(Fault::Unreachable(error)))) => {
             items.push(builder.info(format!("{name} — unreachable")));
+            items.push(builder.info(error.clone()));
+        }
+        // It answered and has Runberth, but its status could not be read.
+        (Some(name), Some(Err(Fault::Unavailable(error)))) => {
+            items.push(builder.info(format!("{name} — Runberth status unavailable")));
             items.push(builder.info(error.clone()));
             // `runberth update` fixes both: it installs this version and the rule.
             if error.contains("too old") || error.contains("sudoers rule") {
@@ -382,8 +390,7 @@ pub fn build(view: &View) -> (Value, HashMap<u32, Action>) {
     }
     // A server without Runberth has no repositories section, not even an
     // empty one.
-    let missing =
-        view.removed || matches!(&view.server, Some(Err(error)) if error == crate::server::NOT_INSTALLED);
+    let missing = view.removed || matches!(&view.server, Some(Err(Fault::NotInstalled)));
     if !(missing && view.repos.is_empty()) {
         items.push(builder.separator());
     }
@@ -490,8 +497,11 @@ fn finish(builder: Builder, view: &View, items: Vec<Value>) -> (Value, HashMap<u
     let tooltip = match icon {
         "attention" => "Runberth — job results need a working GitHub token".to_owned(),
         "offline" if view.removed => "Runberth — removed from the server".to_owned(),
-        "offline" if matches!(&view.server, Some(Err(error)) if error == crate::server::NOT_INSTALLED) => {
+        "offline" if matches!(&view.server, Some(Err(Fault::NotInstalled))) => {
             "Runberth — not installed on the server".to_owned()
+        }
+        "offline" if matches!(&view.server, Some(Err(Fault::Unavailable(_)))) => {
+            "Runberth — server status unavailable".to_owned()
         }
         "offline" => "Runberth — server unreachable".to_owned(),
         "running" if view.activities.iter().any(Activity::running) => {
@@ -546,7 +556,7 @@ mod tests {
         }
     }
 
-    fn view(server: Option<Result<Status, String>>, runs: Vec<Run>) -> View {
+    fn view(server: Option<Result<Status, Fault>>, runs: Vec<Run>) -> View {
         View {
             server_name: Some("ubuntu@192.0.2.1".into()),
             server,
@@ -706,6 +716,7 @@ mod tests {
             started: busy.now - 42,
             finished: None,
             ok: false,
+            notice: false,
             result: String::new(),
             repo: Some(repo.into()),
             verb: verb.into(),
@@ -755,9 +766,9 @@ mod tests {
     #[test]
     fn an_old_server_offers_an_update() {
         let (menu, actions) = build(&view(
-            Some(Err(
-                "The server's Runberth is too old for this app; update it".into()
-            )),
+            Some(Err(Fault::Unavailable(
+                "The server's Runberth is too old for this app; update it".into(),
+            ))),
             vec![],
         ));
         let id = find(&menu["items"], "Update Server…")["id"].as_u64().unwrap() as u32;
@@ -806,7 +817,7 @@ mod tests {
     #[test]
     fn repositories_stay_listed_without_server_actions_while_it_is_unreachable() {
         let down = view(
-            Some(Err("192.0.2.1: Connection timed out".into())),
+            Some(Err(Fault::Unreachable("192.0.2.1: Connection timed out".into()))),
             vec![run(1, "completed", Some("success"))],
         );
         let (menu, actions) = build(&down);
@@ -838,7 +849,7 @@ mod tests {
 
     #[test]
     fn long_steps_are_cut_and_results_stay_after_the_work() {
-        let mut cleaning = view(Some(Err(crate::server::NOT_INSTALLED.into())), vec![]);
+        let mut cleaning = view(Some(Err(Fault::NotInstalled)), vec![]);
         cleaning.activities = vec![Activity {
             id: 1,
             key: "cleanup".into(),
@@ -847,6 +858,7 @@ mod tests {
             started: cleaning.now - 5,
             finished: None,
             ok: false,
+            notice: false,
             result: String::new(),
             repo: None,
             verb: String::new(),
@@ -877,7 +889,10 @@ mod tests {
 
     #[test]
     fn a_cleaned_up_server_says_so_instead_of_unreachable() {
-        let mut removed = view(Some(Err("sudo: a password is required".into())), vec![]);
+        let mut removed = view(
+            Some(Err(Fault::Unavailable("sudo: a password is required".into()))),
+            vec![],
+        );
         removed.removed = true;
         removed.repos.clear();
         let (menu, actions) = build(&removed);
@@ -895,19 +910,42 @@ mod tests {
 
     #[test]
     fn a_server_without_runberth_offers_to_install_it() {
-        let mut fresh = view(Some(Err(crate::server::NOT_INSTALLED.into())), vec![]);
+        let mut fresh = view(Some(Err(Fault::NotInstalled)), vec![]);
         fresh.repos.clear();
         let (menu, _) = build(&fresh);
         assert_eq!(
             labels(&menu["items"])[0..3],
-            ["ubuntu@192.0.2.1 — Runberth not installed", INSTALL_HINT, "---"]
+            [
+                "ubuntu@192.0.2.1 — connected · Runberth not installed",
+                INSTALL_HINT,
+                "---"
+            ]
         );
         assert_eq!(menu["tooltip"], "Runberth — not installed on the server");
     }
 
     #[test]
+    fn a_server_whose_status_cannot_be_read_is_not_called_unreachable() {
+        let (menu, _) = build(&view(
+            Some(Err(Fault::Unavailable("sudo: a password is required".into()))),
+            vec![],
+        ));
+        assert_eq!(
+            labels(&menu["items"])[0..2],
+            [
+                "ubuntu@192.0.2.1 — Runberth status unavailable",
+                "sudo: a password is required"
+            ]
+        );
+        assert_eq!(menu["tooltip"], "Runberth — server status unavailable");
+    }
+
+    #[test]
     fn unreachable_and_unset_servers_are_explained() {
-        let (menu, _) = build(&view(Some(Err("192.0.2.1: Connection timed out".into())), vec![]));
+        let (menu, _) = build(&view(
+            Some(Err(Fault::Unreachable("192.0.2.1: Connection timed out".into()))),
+            vec![],
+        ));
         assert_eq!(menu["icon"], "offline");
         let top = labels(&menu["items"]);
         assert_eq!(

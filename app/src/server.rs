@@ -215,24 +215,63 @@ pub fn command(server: &Server, remote: &[&str], terminal: bool) -> Result<Comma
     Ok(command)
 }
 
-pub fn fetch(server: &Server) -> Result<Status, String> {
-    let output = command(server, &["status", "--json"], false)?
+/// Why the server's status could not be read: three different situations,
+/// each with its own next step, which a single message would blur.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Fault {
+    /// SSH itself failed: the server did not answer, refused the key, or
+    /// presented an unknown host key.
+    Unreachable(String),
+    /// The server answered and has no Runberth: a new server, or one just
+    /// cleaned up. Runberth can be installed.
+    NotInstalled,
+    /// The server answered and has Runberth, but its status could not be
+    /// read, as without the sudoers rule or from a server too old for this
+    /// app. Absence is not assumed.
+    Unavailable(String),
+}
+
+impl Fault {
+    pub fn message(&self) -> String {
+        match self {
+            Self::Unreachable(reason) | Self::Unavailable(reason) => reason.clone(),
+            Self::NotInstalled => NOT_INSTALLED.into(),
+        }
+    }
+}
+
+/// The server's status, or why it could not be read.
+pub fn check(server: &Server) -> Result<Status, Fault> {
+    let output = command(server, &["status", "--json"], false)
+        .map_err(Fault::Unavailable)?
         .stdin(Stdio::null())
         .output()
-        .map_err(|error| format!("Cannot run ssh: {error}"))?;
+        .map_err(|error| Fault::Unreachable(format!("Cannot run ssh: {error}")))?;
     if !output.status.success() {
-        // ssh's own failures (255) mean the server did not answer at all.
-        if output.status.code() != Some(255) && installed(server) == Some(false) {
-            return Err(NOT_INSTALLED.into());
-        }
-        return Err(failure(
+        let reason = failure(
             server.host.trim(),
             "status",
             output.status.code(),
             &String::from_utf8_lossy(&output.stderr),
-        ));
+        );
+        // ssh's own failures (255) mean the server did not answer at all.
+        if output.status.code() == Some(255) {
+            return Err(Fault::Unreachable(reason));
+        }
+        // Absent only when the server says so; an unclear answer, as from a
+        // permission or PATH problem, is no proof.
+        return Err(if installed(server) == Some(false) {
+            Fault::NotInstalled
+        } else {
+            Fault::Unavailable(reason)
+        });
     }
-    Status::parse(&String::from_utf8_lossy(&output.stdout))
+    Status::parse(&String::from_utf8_lossy(&output.stdout)).map_err(Fault::Unavailable)
+}
+
+/// The status, or why not as a message, for callers that only report it.
+pub fn fetch(server: &Server) -> Result<Status, String> {
+    check(server).map_err(|fault| fault.message())
 }
 
 /// Whether the server has Runberth's binary, asked without sudo, which a
@@ -415,5 +454,47 @@ mod tests {
             key: None,
         };
         assert!(command(&server, &["logs", "o/r;id"], false).is_err());
+    }
+
+    /// An unreachable server, one without Runberth, and one whose status
+    /// cannot be read are three different answers, from a stand-in ssh.
+    #[test]
+    fn status_failures_are_told_apart() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("runberth-app-check-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // `status` exits with the code in `status`; `test -x` with the code in
+        // `binary`, as ssh passes on the remote command's exit code.
+        let ssh = dir.join("ssh");
+        std::fs::write(
+            &ssh,
+            format!(
+                "#!/bin/sh\ncase \"$*\" in *\"test -x\"*) exit $(cat {0}/binary) ;; esac\n\
+                 echo 'refused or failed' >&2\nexit $(cat {0}/status)\n",
+                dir.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Only this test sets it, and nothing else here starts ssh.
+        unsafe { std::env::set_var("RUNBERTH_APP_SSH", &ssh) };
+        let server = Server {
+            host: "192.0.2.1".into(),
+            user: "u".into(),
+            port: 22,
+            key: None,
+        };
+        let check_with = |status: &str, binary: &str| {
+            std::fs::write(dir.join("status"), status).unwrap();
+            std::fs::write(dir.join("binary"), binary).unwrap();
+            check(&server).unwrap_err()
+        };
+        assert!(matches!(check_with("255", "255"), Fault::Unreachable(_)));
+        assert_eq!(check_with("1", "1"), Fault::NotInstalled);
+        // The binary is there, or the answer is unclear: not absent.
+        assert!(matches!(check_with("1", "0"), Fault::Unavailable(_)));
+        assert!(matches!(check_with("1", "255"), Fault::Unavailable(_)));
+        unsafe { std::env::remove_var("RUNBERTH_APP_SSH") };
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -351,6 +351,7 @@ fn activity_lines() -> Vec<serde_json::Value> {
                 "key": activity.key,
                 "running": activity.running(),
                 "ok": activity.ok,
+                "notice": activity.notice,
                 "line": activity.line(now),
                 "output": activity.has_output(),
                 "progress": activity.progress.map(|(number, total)| [number, total]),
@@ -929,31 +930,38 @@ fn test_connection() {
         return;
     };
     in_background(move || {
-        let (message, ok) = match config::load(&config::settings_path()) {
-            Err(error) => (error, false),
-            Ok(config) => match config.server() {
-                None => ("Enter the server's host first".to_owned(), false),
-                Some(server) => match server::fetch(server) {
-                    Ok(status) => {
-                        let repos = status.runners.as_ref().map_or(0, Vec::len);
-                        let noun = if repos == 1 { "repository" } else { "repositories" };
-                        (
-                            format!("Connected: Runberth {}, {repos} {noun}", status.version),
-                            true,
-                        )
-                    }
-                    Err(error) => (error, false),
-                },
-            },
+        let server = config::load(&config::settings_path()).map(|config| config.server().cloned());
+        let server = match server {
+            Err(error) => return activity.finish(false, &format!("Couldn't test the connection: {error}")),
+            Ok(None) => {
+                return activity.finish(
+                    false,
+                    "Couldn't test the connection: enter the server's host first",
+                );
+            }
+            Ok(Some(server)) => server,
         };
-        activity.finish(
-            ok,
-            &if ok {
-                message
-            } else {
-                format!("Couldn't connect: {message}")
-            },
-        );
+        match server::check(&server) {
+            Ok(status) => {
+                let repos = status.runners.as_ref().map_or(0, Vec::len);
+                let noun = if repos == 1 { "repository" } else { "repositories" };
+                activity.finish(
+                    true,
+                    &format!("Connected: Runberth {}, {repos} {noun}", status.version),
+                );
+            }
+            // SSH worked: the connection is fine, and the next step is to
+            // install Runberth, not to fix anything.
+            Err(server::Fault::NotInstalled) => {
+                activity.notice("Connected: Runberth is not installed; choose Install Runberth…");
+            }
+            Err(server::Fault::Unreachable(reason)) => {
+                activity.finish(false, &format!("Couldn't reach the server: {reason}"));
+            }
+            Err(server::Fault::Unavailable(reason)) => {
+                activity.finish(false, &format!("Couldn't read Runberth's status: {reason}"));
+            }
+        }
     });
 }
 
@@ -1042,7 +1050,7 @@ impl Poller {
     fn remember(
         &mut self,
         server: Option<&config::Server>,
-        result: Option<&Result<server::Status, String>>,
+        result: Option<&Result<server::Status, server::Fault>>,
     ) -> Option<&server::Status> {
         if self.last_status.as_ref().map(|(from, _)| from) != server {
             self.last_status = None;
@@ -1060,10 +1068,10 @@ impl Poller {
             config::Config::parse("{}").expect("empty settings parse")
         });
         let server = config.server().cloned();
-        let result = server.as_ref().map(server::fetch);
+        let result = server.as_ref().map(server::check);
         let installed = match &result {
             Some(Ok(_)) => 1,
-            Some(Err(error)) if error == server::NOT_INSTALLED => 0,
+            Some(Err(server::Fault::NotInstalled)) => 0,
             _ => -1,
         };
         if INSTALLED.swap(installed, Ordering::Relaxed) != installed {
@@ -1370,7 +1378,7 @@ mod tests {
             Some(&status)
         );
         // Unreachable: the repositories stay listed from the last answer.
-        let timeout = Err("Connection timed out".to_owned());
+        let timeout = Err(server::Fault::Unreachable("Connection timed out".to_owned()));
         assert_eq!(poller.remember(Some(&first), Some(&timeout)), Some(&status));
         // Another server: nothing is known about it yet.
         assert_eq!(poller.remember(Some(&second), Some(&timeout)), None);

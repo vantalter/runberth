@@ -32,6 +32,9 @@ pub struct Activity {
     pub started: i64,
     pub finished: Option<i64>,
     pub ok: bool,
+    /// Ended without failing, but with something to do next, as a test that
+    /// reached a server without Runberth: neither a success nor an error.
+    pub notice: bool,
     /// How it ended, as "Connected aerofoil" or "Couldn't connect
     /// aerofoil: the reason".
     pub result: String,
@@ -122,7 +125,11 @@ impl Activity {
     }
 
     fn outcome(&self, finished: i64) -> String {
-        let mark = if self.ok { "✓" } else { "✗" };
+        let mark = match (self.ok, self.notice) {
+            (true, true) => "ⓘ",
+            (true, false) => "✓",
+            (false, _) => "✗",
+        };
         // Work done at once has no time worth saying.
         match finished - self.started {
             0 => format!("{mark} {}", self.result),
@@ -168,6 +175,7 @@ impl Activities {
             result: String::new(),
             repo: repo.map(str::to_owned),
             verb: verb.to_owned(),
+            notice: false,
             output: Vec::new(),
             progress: None,
             target: String::new(),
@@ -276,6 +284,17 @@ impl Handle {
     pub fn finish(self, ok: bool, result: &str) {
         if let Ok(mut activities) = ACTIVITIES.lock() {
             activities.finish(self.0, ok, result, now());
+        }
+        changed();
+    }
+
+    /// Ends it without failing, with a next step, as a neutral notice.
+    pub fn notice(self, result: &str) {
+        if let Ok(mut activities) = ACTIVITIES.lock() {
+            activities.finish(self.0, true, result, now());
+            if let Some(activity) = activities.find_mut(self.0) {
+                activity.notice = true;
+            }
         }
         changed();
     }
