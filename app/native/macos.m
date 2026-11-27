@@ -1022,6 +1022,66 @@ static ActivityWindow *activityWindow(void) {
 }
 @end
 
+/* The plan, grouped: each group's name, then what it removes, so the
+ * user can review every resource before confirming. */
+static NSAttributedString *planSummary(NSArray<NSDictionary *> *groups) {
+    NSMutableAttributedString *text = [[NSMutableAttributedString alloc] init];
+    // "•", a tab, then the text, which wrapped lines line up with.
+    NSMutableParagraphStyle *item = [[NSMutableParagraphStyle alloc] init];
+    item.tabStops = @[ [[NSTextTab alloc] initWithTextAlignment:NSTextAlignmentLeft location:14 options:@{}] ];
+    item.defaultTabInterval = 14;
+    item.firstLineHeadIndent = 0;
+    item.headIndent = 14;
+    item.paragraphSpacing = 2;
+    NSMutableParagraphStyle *heading = [[NSMutableParagraphStyle alloc] init];
+    heading.paragraphSpacingBefore = 8;
+    heading.paragraphSpacing = 3;
+    for (NSDictionary *group in groups) {
+        NSString *title = group[@"title"];
+        BOOL kept = [title isEqualToString:@"Not removed"];
+        [text appendAttributedString:[[NSAttributedString alloc]
+                                         initWithString:[NSString stringWithFormat:@"%@%@\n", text.length ? @"" : @"", title]
+                                             attributes:@{
+                                                 NSFontAttributeName : [NSFont systemFontOfSize:12 weight:NSFontWeightSemibold],
+                                                 NSForegroundColorAttributeName : NSColor.labelColor,
+                                                 NSParagraphStyleAttributeName : text.length ? heading : item,
+                                             }]];
+        for (NSString *entry in group[@"items"])
+            [text appendAttributedString:[[NSAttributedString alloc]
+                                             initWithString:[NSString stringWithFormat:@"•\t%@\n", entry]
+                                                 attributes:@{
+                                                     NSFontAttributeName : [NSFont systemFontOfSize:12],
+                                                     NSForegroundColorAttributeName :
+                                                         kept ? NSColor.secondaryLabelColor : NSColor.labelColor,
+                                                     NSParagraphStyleAttributeName : item,
+                                                 }]];
+    }
+    return text;
+}
+
+/* A scrolling, selectable text view of a fixed size, for the sheet. */
+static NSScrollView *readingView(CGFloat height) {
+    NSScrollView *scroll = [NSTextView scrollableTextView];
+    scroll.borderType = NSBezelBorder;
+    NSTextView *text = scroll.documentView;
+    text.editable = NO;
+    text.textContainerInset = NSMakeSize(6, 6);
+    [NSLayoutConstraint activateConstraints:@[
+        [scroll.widthAnchor constraintEqualToConstant:460],
+        [scroll.heightAnchor constraintEqualToConstant:height],
+    ]];
+    return scroll;
+}
+
+/* A sheet that Escape cancels, with Cancel also the Return default. */
+@interface CleanupSheet : NSWindow
+@end
+@implementation CleanupSheet
+- (void)cancelOperation:(id)sender {
+    [self.sheetParent endSheet:self returnCode:NSModalResponseCancel];
+}
+@end
+
 /* Server, GitHub, and General tabs. Edits are saved to settings.json shortly
  * after typing stops; Rust validates them and reports problems back. */
 @interface Settings : NSObject <NSWindowDelegate, NSTextFieldDelegate>
@@ -1055,6 +1115,9 @@ static ActivityWindow *activityWindow(void) {
 @property NSButton *commandLineButton;
 
 @property NSButton *cleanupButton;
+/* In the cleanup sheet: the raw plan's disclosure, and what opens it. */
+@property NSButton *rawPlanDisclosure;
+@property(copy) void (^rawPlanToggle)(BOOL open);
 /* Whether an install or a cleanup runs, which keeps its button off. */
 @property BOOL installRunning, cleanupRunning;
 /* A settings error, such as a host that is not one, under the Server
@@ -1586,10 +1649,10 @@ static NSString *shellQuoted(NSString *path) {
 }
 /* Shows the server's dry-run plan and removes everything only on a second,
  * explicit choice: cleanup cannot be undone. */
-- (void)confirmCleanup:(NSString *)plan {
-    // A sheet of its own rather than an alert: an alert centres its icon
-    // above the text and stacks its buttons when narrow.
-    // The same red mark as the cleanup panel on the Server tab.
+/* Asks to confirm the server's cleanup plan: which server, what it removes
+ * grouped, and the server's exact text on request. `changed` when the plan
+ * differs from one confirmed before, which then removed nothing. */
+- (void)confirmCleanup:(NSDictionary *)state {
     NSImageView *icon = [NSImageView
         imageViewWithImage:[NSImage imageWithSystemSymbolName:@"exclamationmark.circle.fill"
                                      accessibilityDescription:@"Warning"]];
@@ -1597,58 +1660,105 @@ static NSString *shellQuoted(NSString *path) {
                                                                                weight:NSFontWeightSemibold];
     icon.contentTintColor = errorColor();
     NSTextField *title = [NSTextField labelWithString:@"Remove Runberth from the server?"];
-    title.font = [NSFont systemFontOfSize:17 weight:NSFontWeightBold];
-    NSStackView *heading = row(@[ icon, title ]);
-    heading.spacing = 10;
+    title.font = [NSFont systemFontOfSize:17 weight:NSFontWeightSemibold];
+    NSTextField *target = [NSTextField labelWithString:state[@"cleanup_target"] ?: @""];
+    target.font = [NSFont systemFontOfSize:13];
+    target.textColor = NSColor.secondaryLabelColor;
+    NSStackView *titles = column(@[ title, target ]);
+    titles.spacing = 2;
+    NSStackView *heading = row(@[ icon, titles ]);
+    heading.spacing = 12;
     heading.alignment = NSLayoutAttributeCenterY;
 
     NSTextField *message = [NSTextField
-        wrappingLabelWithString:@"Cleanup removes everything in this plan, including each runner's GitHub "
-                                @"registration. It cannot be undone. Change the repositories' runs-on first."];
-    message.font = [NSFont systemFontOfSize:NSFont.systemFontSize];
+        wrappingLabelWithString:@"This removes the Runberth-managed resources listed below, including GitHub runner "
+                                @"registrations. This can't be undone. Update affected workflows' runs-on before "
+                                @"removing their runners."];
+    message.font = [NSFont systemFontOfSize:13];
     message.preferredMaxLayoutWidth = 460;
+    NSMutableArray<NSView *> *parts = [NSMutableArray arrayWithObjects:heading, message, nil];
+    if ([state[@"cleanup_changed"] boolValue]) {
+        NSTextField *changed = [NSTextField
+            wrappingLabelWithString:@"The plan changed since you reviewed it, so nothing was removed. Review it again."];
+        changed.font = [NSFont systemFontOfSize:13 weight:NSFontWeightMedium];
+        changed.textColor = warningColor();
+        changed.preferredMaxLayoutWidth = 460;
+        [parts addObject:changed];
+    }
 
-    // The server's own plan, as `runberth cleanup` prints it.
-    NSScrollView *scroll = [NSTextView scrollableTextView];
-    scroll.borderType = NSBezelBorder;
-    NSTextView *text = scroll.documentView;
-    text.editable = NO;
-    text.font = [NSFont monospacedSystemFontOfSize:NSFont.smallSystemFontSize weight:NSFontWeightRegular];
-    text.string = plan;
-    text.textContainerInset = NSMakeSize(4, 6);
+    NSScrollView *summary = readingView(170);
+    NSTextView *summaryText = summary.documentView;
+    NSArray *groups = [state[@"cleanup_groups"] isKindOfClass:NSArray.class] ? state[@"cleanup_groups"] : @[];
+    [summaryText.textStorage setAttributedString:planSummary(groups)];
+    [parts addObject:summary];
 
-    // Side by side at the right: Cancel, which Escape chooses, and Remove
-    // Everything, a destructive button, which Return never chooses.
+    // The server's own words, as `runberth cleanup` prints them.
+    NSScrollView *raw = readingView(120);
+    NSTextView *rawText = raw.documentView;
+    rawText.font = [NSFont monospacedSystemFontOfSize:11 weight:NSFontWeightRegular];
+    rawText.string = state[@"cleanup_plan"] ?: @"";
+    raw.hidden = YES;
+    NSButton *disclosure = [[NSButton alloc] init];
+    disclosure.bezelStyle = NSBezelStyleDisclosure;
+    [disclosure setButtonType:NSButtonTypePushOnPushOff];
+    disclosure.title = @"";
+    NSButton *rawTitle = [NSButton buttonWithTitle:@"Show Raw Plan" target:nil action:nil];
+    rawTitle.bordered = NO;
+    rawTitle.font = [NSFont systemFontOfSize:12];
+    NSStackView *rawRow = row(@[ disclosure, rawTitle ]);
+    rawRow.spacing = 4;
+    [parts addObjectsFromArray:@[ rawRow, raw ]];
+
+    // Side by side at the right: Cancel, which Return and Escape choose,
+    // and Remove Runberth, a destructive button only a click chooses.
     NSButton *cancel = pushButton(@"Cancel", self, @selector(endCleanupSheet:));
     cancel.tag = NSModalResponseCancel;
-    cancel.keyEquivalent = @"\033";
-    NSButton *remove = pushButton(@"Remove Everything", self, @selector(endCleanupSheet:));
+    cancel.keyEquivalent = @"\r";
+    NSButton *remove = pushButton(@"Remove Runberth", self, @selector(endCleanupSheet:));
     remove.tag = NSModalResponseOK;
     remove.hasDestructiveAction = YES;
     NSView *gap = [[NSView alloc] init];
     [gap setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
-    NSStackView *buttons = row(@[ gap, cancel, remove ]);
+    NSStackView *buttons = row(@[ gap, remove, cancel ]);
     buttons.spacing = 10;
+    [buttons.widthAnchor constraintEqualToConstant:460].active = YES;
+    [parts addObject:buttons];
 
-    NSStackView *content = column(@[ heading, message, scroll, buttons ]);
+    NSStackView *content = column(parts);
     content.spacing = 12;
-    [content setCustomSpacing:20 afterView:scroll];
+    [content setCustomSpacing:4 afterView:rawRow];
+    [content setCustomSpacing:20 afterView:raw];
+    [content setCustomSpacing:20 afterView:summary];
     content.edgeInsets = NSEdgeInsetsMake(20, 20, 20, 20);
-    [NSLayoutConstraint activateConstraints:@[
-        [message.widthAnchor constraintEqualToConstant:460],
-        [scroll.widthAnchor constraintEqualToConstant:460],
-        [scroll.heightAnchor constraintEqualToConstant:150],
-        [buttons.widthAnchor constraintEqualToConstant:460],
-    ]];
+    [message.widthAnchor constraintEqualToConstant:460].active = YES;
 
-    NSWindow *sheet = [[NSWindow alloc] initWithContentRect:NSZeroRect
-                                                  styleMask:NSWindowStyleMaskTitled
-                                                    backing:NSBackingStoreBuffered
-                                                      defer:NO];
+    CleanupSheet *sheet = [[CleanupSheet alloc] initWithContentRect:NSZeroRect
+                                                          styleMask:NSWindowStyleMaskTitled
+                                                            backing:NSBackingStoreBuffered
+                                                              defer:NO];
     sheet.contentView = content;
     [sheet setContentSize:content.fittingSize];
+    // The disclosure and its words show the raw plan; the sheet grows.
+    __weak NSWindow *weakSheet = sheet;
+    void (^toggle)(BOOL) = ^(BOOL open) {
+      disclosure.state = open ? NSControlStateValueOn : NSControlStateValueOff;
+      raw.hidden = !open;
+      [content setCustomSpacing:open ? 4 : 20 afterView:rawRow];
+      [content layoutSubtreeIfNeeded];
+      [weakSheet setContentSize:content.fittingSize];
+    };
+    self.rawPlanToggle = toggle;
+    disclosure.target = self;
+    disclosure.action = @selector(toggleRawPlan:);
+    rawTitle.target = self;
+    rawTitle.action = @selector(toggleRawPlan:);
+    self.rawPlanDisclosure = disclosure;
+    [content setCustomSpacing:20 afterView:rawRow];
+
     [self.window beginSheet:sheet
           completionHandler:^(NSModalResponse response) {
+            self.rawPlanToggle = nil;
+            self.rawPlanDisclosure = nil;
             if (response == NSModalResponseOK) {
                 self.cleanupButton.enabled = NO;
                 activityWindow().awaited = @"cleanup";
@@ -1658,6 +1768,12 @@ static NSString *shellQuoted(NSString *path) {
             }
           }];
     [sheet makeFirstResponder:cancel];
+}
+- (void)toggleRawPlan:(NSButton *)sender {
+    BOOL open = sender == self.rawPlanDisclosure ? sender.state == NSControlStateValueOn
+                                                  : self.rawPlanDisclosure.state != NSControlStateValueOn;
+    if (self.rawPlanToggle)
+        self.rawPlanToggle(open);
 }
 - (void)endCleanupSheet:(NSButton *)sender {
     [self.window endSheet:sender.window returnCode:sender.tag];
@@ -1724,7 +1840,7 @@ static NSString *shellQuoted(NSString *path) {
         setStatus(self.errorLine, state[@"error"], NO);
     }
     if (state[@"cleanup_plan"])
-        [self confirmCleanup:state[@"cleanup_plan"]];
+        [self confirmCleanup:state];
     if (state[@"installed"]) {
         // 1 installed, 0 not, -1 not known: each button stays available
         // unless the server is known not to need it.

@@ -4,7 +4,7 @@
 //! the UI loop, the tray icon, its menu, and notifications.
 
 use crate::{
-    activity, cli, config, github, install, login, menu, native, report, runs, server, settings, token,
+    activity, cli, config, github, install, login, menu, native, plan, report, runs, server, settings, token,
     updates,
 };
 use std::collections::HashMap;
@@ -108,6 +108,10 @@ impl Change {
 /// The server a cleanup removed Runberth from, until it answers again: its
 /// failing status then means "removed", not "unreachable".
 static REMOVED: Mutex<Option<config::Server>> = Mutex::new(None);
+/// The cleanup plan last shown for confirmation, and the server it came
+/// from: confirming removes only that plan from that server, and only if
+/// the server still reports it when asked again.
+static PREVIEWED: Mutex<Option<(config::Server, Vec<String>)>> = Mutex::new(None);
 /// Set when the repositories to connect should be listed again.
 static LIST_AGAIN: AtomicBool = AtomicBool::new(false);
 
@@ -258,13 +262,11 @@ pub unsafe extern "C" fn runberth_app_event(kind: *const c_char, value: *const c
             let Some(activity) = activity::begin("cleanup", "Reading the cleanup plan") else {
                 return;
             };
-            in_background(move || match run_on_server(&["cleanup"], false) {
+            in_background(move || match read_plan() {
                 // The plan leads to a question, not a result.
-                Ok(plan) => {
+                Ok((server, plan)) => {
                     activity.dismiss();
-                    native::settings_status(
-                        &json!({"cleanup_plan": String::from_utf8_lossy(&plan).trim_end()}).to_string(),
-                    );
+                    show_plan(&server, &plan, false);
                 }
                 Err(error) => activity.finish(false, &format!("Couldn't read the cleanup plan: {error}")),
             });
@@ -273,7 +275,25 @@ pub unsafe extern "C" fn runberth_app_event(kind: *const c_char, value: *const c
             let Some(activity) = activity::begin("cleanup", "Removing Runberth from the server") else {
                 return;
             };
-            in_background(move || cleanup_server(activity));
+            in_background(move || {
+                // Asked again just before: what was confirmed must still be
+                // what the server would remove, from the same server.
+                let confirmed = PREVIEWED.lock().ok().and_then(|mut previewed| previewed.take());
+                match (read_plan(), confirmed) {
+                    (Ok((server, plan)), Some((was, resources)))
+                        if server == was && plan::resources(&plan) == resources =>
+                    {
+                        cleanup_server(activity);
+                    }
+                    (Ok((server, plan)), _) => {
+                        activity.dismiss();
+                        show_plan(&server, &plan, true);
+                    }
+                    (Err(error), _) => {
+                        activity.finish(false, &format!("Couldn't check the cleanup plan again: {error}"));
+                    }
+                }
+            });
         }
         "settings-file" => open_settings_file(),
         "login-toggle" => {
@@ -743,6 +763,37 @@ fn show_settings() {
 
 /// Removes Runberth from the server, as an activity with its steps: each line
 /// the server prints names one, or apt's package.
+/// The server's cleanup plan, read without changing anything, and the
+/// server it came from.
+fn read_plan() -> Result<(config::Server, String), String> {
+    let server = config::load(&config::settings_path())?
+        .server()
+        .cloned()
+        .ok_or("Enter the server's host first")?;
+    let plan = run_on_server(&["cleanup"], false)?;
+    Ok((server, String::from_utf8_lossy(&plan).trim_end().to_owned()))
+}
+
+/// Asks to confirm a cleanup plan, grouped, with the server's own text;
+/// `changed` when it differs from the one confirmed before.
+fn show_plan(server: &config::Server, plan: &str, changed: bool) {
+    if let Ok(mut previewed) = PREVIEWED.lock() {
+        *previewed = Some((
+            server.clone(),
+            plan::resources(plan).into_iter().map(str::to_owned).collect(),
+        ));
+    }
+    native::settings_status(
+        &json!({
+            "cleanup_plan": plan,
+            "cleanup_groups": plan::groups(plan),
+            "cleanup_target": server.label(),
+            "cleanup_changed": changed,
+        })
+        .to_string(),
+    );
+}
+
 fn cleanup_server(activity: activity::Handle) {
     let result = stream_on_server(&["cleanup", "--execute", "--github-token-stdin"], true, |line| {
         activity.step(line);

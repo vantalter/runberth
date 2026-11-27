@@ -24,6 +24,8 @@ mod menu;
 #[cfg(feature = "tray")]
 mod native;
 #[cfg(feature = "tray")]
+mod plan;
+#[cfg(feature = "tray")]
 mod runs;
 #[cfg(feature = "tray")]
 mod tray;
