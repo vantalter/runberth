@@ -31,7 +31,7 @@ pub enum Action {
     /// Open an activity's whole output in the text editor.
     ShowOutput(u64),
     /// macOS: the Activity window, with the work's steps and its output.
-    ShowActivity(u64),
+    ShowActivity,
     Quit,
 }
 
@@ -79,8 +79,10 @@ impl Builder {
         self.next += 1;
         self.next
     }
+    /// A line that says something rather than does something: drawn as
+    /// readable text on macOS, not as a greyed-out command.
     fn info(&mut self, label: impl Into<String>) -> Value {
-        json!({"id": self.id(), "label": label.into(), "enabled": false})
+        json!({"id": self.id(), "label": label.into(), "enabled": false, "info": true})
     }
     fn item(&mut self, label: impl Into<String>, action: Action) -> Value {
         let id = self.id();
@@ -309,17 +311,16 @@ pub fn build(view: &View) -> (Value, HashMap<u32, Action>) {
         for line in activity.menu_lines(view.now) {
             items.push(builder.info(short_line(&line)));
         }
-        // Its steps and everything it printed, not only its latest line;
-        // Linux, with no Activity window, opens the output.
-        if activity.has_output() {
-            items.push(if cfg!(target_os = "macos") {
-                builder.item("Show Details…", Action::ShowActivity(activity.id))
-            } else {
-                builder.item("Show Output", Action::ShowOutput(activity.id))
-            });
+        // Linux, with no Activity window, opens each one's output.
+        if !SETTINGS_WINDOW && activity.has_output() {
+            items.push(builder.item("Show Output", Action::ShowOutput(activity.id)));
         }
     }
     if !view.activities.is_empty() {
+        // On macOS, under the work: its steps and everything it printed.
+        if SETTINGS_WINDOW {
+            items.push(builder.item("Show Activity…", Action::ShowActivity));
+        }
         items.push(builder.separator());
     }
     match (&view.server_name, &view.server) {
@@ -413,6 +414,11 @@ pub fn build(view: &View) -> (Value, HashMap<u32, Action>) {
         items.push(connect_item(&mut builder, view));
     }
     items.push(builder.separator());
+    // Always there on macOS, with or without a server: above with recent
+    // work, or here, opening the latest result or saying there is none.
+    if SETTINGS_WINDOW && view.activities.is_empty() {
+        items.push(builder.item("Show Activity…", Action::ShowActivity));
+    }
     items.push(builder.item("Refresh Now", Action::Refresh));
     // Linux opens settings.json itself; macOS has a Settings window.
     let settings = if cfg!(target_os = "linux") {
@@ -737,16 +743,27 @@ mod tests {
         ];
         let (menu, _) = build(&busy);
         let top = labels(&menu["items"]);
-        // Above everything, with the server's latest step.
+        // Above everything, with the server's latest step, and on macOS one
+        // way into the Activity window.
         assert_eq!(
-            top[0..4],
+            top[0..3],
             [
                 "Disconnecting r… 0:42",
                 "Connecting new… 0:42",
                 "Installing runner dependencies: libicu74",
-                "---"
             ]
         );
+        let after = if SETTINGS_WINDOW { 4 } else { 3 };
+        assert_eq!(top[after], "---");
+        if SETTINGS_WINDOW {
+            assert_eq!(top[3], "Show Activity…");
+        }
+        assert_eq!(
+            top.iter().filter(|label| *label == "Show Activity…").count(),
+            usize::from(SETTINGS_WINDOW)
+        );
+        // Information reads as information, not as a command turned off.
+        assert_eq!(menu["items"][0]["info"], true);
         assert_eq!(menu["icon"], "running");
         assert_eq!(menu["tooltip"], "Runberth — Disconnecting r, Connecting new");
         let repo = find(&menu["items"], "r — disconnecting…");
@@ -905,7 +922,12 @@ mod tests {
         assert!(!actions.values().any(|action| *action == Action::UpdateServer));
         assert_eq!(menu["icon"], "offline");
         assert_eq!(menu["tooltip"], "Runberth — removed from the server");
-        assert_eq!(labels(&menu["items"])[2..4], ["---", "Refresh Now"]);
+        let next = if SETTINGS_WINDOW {
+            "Show Activity…"
+        } else {
+            "Refresh Now"
+        };
+        assert_eq!(labels(&menu["items"])[2..4], ["---", next]);
     }
 
     #[test]

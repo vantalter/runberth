@@ -171,7 +171,7 @@ fn perform(action: Action) {
         Action::UpdateServer => in_background(|| install_in_app(&["update".to_owned()])),
         Action::Report => report_problem(),
         Action::ShowOutput(id) => show_output(id),
-        Action::ShowActivity(id) => native::show_activity(id),
+        Action::ShowActivity => native::show_activity(0),
         Action::Disconnect(repo) => start_operation("disconnect", repo),
         // Quitting mid-install or mid-cleanup could leave the server half
         // done, so macOS asks first; Linux has no dialog to ask with.

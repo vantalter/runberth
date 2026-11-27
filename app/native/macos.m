@@ -836,7 +836,7 @@ static NSString *shortTitle(NSString *title) {
 @implementation ActivityWindow
 - (void)build {
     self.entries = [NSMutableDictionary dictionary];
-    self.empty = [NSTextField labelWithString:@"No work in the last few minutes."];
+    self.empty = [NSTextField labelWithString:@"No recent activity"];
     self.empty.textColor = NSColor.secondaryLabelColor;
     self.list = stackOf(@[ self.empty ], NSUserInterfaceLayoutOrientationVertical, NSLayoutAttributeCenterX, 16);
     self.list.distribution = NSStackViewDistributionFill;
@@ -2084,6 +2084,15 @@ static NSString *shellQuoted(NSString *path) {
         item.target = self;
         item.tag = [spec[@"id"] integerValue];
         item.enabled = [spec[@"enabled"] boolValue];
+        // Information, as the server and its memory, is not a command turned
+        // off: macOS would grey it out like one, so it keeps readable text.
+        if ([spec[@"info"] boolValue])
+            item.attributedTitle = [[NSAttributedString alloc]
+                initWithString:item.title
+                    attributes:@{
+                        NSFontAttributeName : [NSFont menuFontOfSize:0],
+                        NSForegroundColorAttributeName : NSColor.secondaryLabelColor,
+                    }];
         if (spec[@"checked"])
             item.state = [spec[@"checked"] boolValue] ? NSControlStateValueOn : NSControlStateValueOff;
         NSArray *children = spec[@"children"];
