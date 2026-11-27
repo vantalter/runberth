@@ -189,7 +189,7 @@ static NSTabViewItem *pane(NSString *title, NSImage *image, NSView *content) {
     [view addSubview:content];
     [NSLayoutConstraint activateConstraints:@[
         [content.topAnchor constraintEqualToAnchor:view.topAnchor constant:20],
-        [content.leadingAnchor constraintGreaterThanOrEqualToAnchor:view.leadingAnchor constant:30],
+        [content.leadingAnchor constraintGreaterThanOrEqualToAnchor:view.leadingAnchor constant:18],
         [content.centerXAnchor constraintEqualToAnchor:view.centerXAnchor],
         [content.bottomAnchor constraintEqualToAnchor:view.bottomAnchor constant:-20],
         [view.widthAnchor constraintEqualToConstant:540],
@@ -322,6 +322,8 @@ static NSBox *ruleLine(void) {
         self.ring.strokeStart = 0;
         self.ring.strokeEnd = 0.8;
         [self.layer addSublayer:self.ring];
+        // Shown only once it spins.
+        self.hidden = YES;
     }
     return self;
 }
@@ -1048,24 +1050,26 @@ static BOOL changeRunning(void) {
     return NO;
 }
 
-/* Remove Runberth…, a destructive button filled red, in a red-edged panel. While
- * cleanup is unavailable, as on a server without Runberth, the button is
- * disabled and the panel and its icon turn grey; the text stays readable,
- * with the reason beneath it. */
-@interface CleanupButton : NSButton
-/* Its title, kept when it is redrawn in red or not. */
+/* A button filled with a colour while it is available: Remove Runberth…
+ * in the red of the warning mark, and Install Runberth… in the accent
+ * colour. In an inactive window macOS draws no fill, so a title meant for
+ * the fill follows the window's state. A cleanup button also turns its
+ * panel and icon grey while cleanup is unavailable; the text stays
+ * readable, with the reason beneath it. */
+@interface FilledButton : NSButton
+/* Its title, kept when it is redrawn with the fill or without. */
 @property(copy) NSString *label;
+/* The fill, or nil for an ordinary button; red ones are destructive. */
+@property NSColor *fill;
+@property BOOL destructive;
 @property(weak) NSBox *panel;
 @property(weak) NSImageView *icon;
-@property(weak) NSTextField *heading;
 @end
-@implementation CleanupButton
+@implementation FilledButton
 - (void)setEnabled:(BOOL)enabled {
     [super setEnabled:enabled];
     [self restyle];
 }
-/* An inactive window draws no button colour, so a title meant for the red
- * would vanish on the grey: it follows the window's state. */
 - (void)viewDidMoveToWindow {
     [super viewDidMoveToWindow];
     [NSNotificationCenter.defaultCenter removeObserver:self];
@@ -1084,24 +1088,29 @@ static BOOL changeRunning(void) {
 - (void)dealloc {
     [NSNotificationCenter.defaultCenter removeObserver:self];
 }
-/* Filled with the warning mark's red while cleanup is available: white
- * text on the dark red of light mode, near-black on the light red of dark
- * mode, either way readable. */
+/* White on the fill, except near-black on the light red of dark mode. */
+- (NSColor *)onFill {
+    if (!self.destructive)
+        return NSColor.whiteColor;
+    return [NSColor colorWithName:nil
+                  dynamicProvider:^NSColor *(NSAppearance *appearance) {
+                    BOOL dark = [appearance bestMatchFromAppearancesWithNames:@[
+                        NSAppearanceNameAqua, NSAppearanceNameDarkAqua
+                    ]] == NSAppearanceNameDarkAqua;
+                    return dark ? [NSColor colorWithWhite:0.1 alpha:1] : NSColor.whiteColor;
+                  }];
+}
 - (void)restyle {
     BOOL enabled = self.enabled;
-    self.hasDestructiveAction = enabled;
-    self.bezelColor = enabled ? errorColor() : nil;
-    NSColor *onRed = [NSColor colorWithName:nil
-                            dynamicProvider:^NSColor *(NSAppearance *appearance) {
-                              BOOL dark = [appearance bestMatchFromAppearancesWithNames:@[
-                                  NSAppearanceNameAqua, NSAppearanceNameDarkAqua
-                              ]] == NSAppearanceNameDarkAqua;
-                              return dark ? [NSColor colorWithWhite:0.1 alpha:1] : NSColor.whiteColor;
-                            }];
-    BOOL red = enabled && self.window.keyWindow;
-    NSDictionary *attributes = red ? @{NSForegroundColorAttributeName : onRed, NSFontAttributeName : self.font}
+    BOOL filled = enabled && self.fill;
+    self.hasDestructiveAction = enabled && self.destructive;
+    self.bezelColor = filled ? self.fill : nil;
+    NSDictionary *attributes = filled && self.window.keyWindow
+                                   ? @{NSForegroundColorAttributeName : [self onFill], NSFontAttributeName : self.font}
                                    : @{NSFontAttributeName : self.font};
     self.attributedTitle = [[NSAttributedString alloc] initWithString:self.label ?: self.title attributes:attributes];
+    if (!self.panel)
+        return;
     NSColor *tint = enabled ? errorColor() : NSColor.tertiaryLabelColor;
     self.panel.fillColor = enabled ? [tint colorWithAlphaComponent:0.07] : NSColor.quaternaryLabelColor;
     self.panel.borderColor = enabled ? [tint colorWithAlphaComponent:0.35] : NSColor.separatorColor;
@@ -1209,10 +1218,12 @@ static NSScrollView *readingView(CGFloat height) {
 @property(copy) void (^rawPlanToggle)(BOOL open);
 /* Whether an install or a cleanup runs, which keeps its button off. */
 @property BOOL installRunning, cleanupRunning;
-/* Under the Server form's buttons: a symbol, a line, and Show Activity…
- * while an install or cleanup runs. */
-@property NSTextField *errorLine;
-@property NSImageView *statusIcon;
+/* The server's state panel: its tint, symbol or ring, title, and line
+ * beneath, with Show Activity… while an install or cleanup runs. */
+@property NSBox *statePanel;
+@property NSImageView *stateIcon;
+@property RingSpinner *stateSpinner;
+@property NSTextField *stateTitle, *stateDetail;
 @property NSButton *statusAction;
 /* A settings error, such as a host that is not one, until an edit fixes
  * it; it comes first on that line. */
@@ -1221,6 +1232,7 @@ static NSScrollView *readingView(CGFloat height) {
 @property NSDictionary *serverState;
 /* Under the cleanup panel's bullets, why it is unavailable. */
 @property NSTextField *cleanupReason;
+@property NSBox *cleanupReasonRule;
 /* The activities Rust sent last, for the buttons they keep off. */
 @property NSArray<NSDictionary *> *activities;
 @property NSTimer *saveTimer;
@@ -1242,44 +1254,105 @@ static NSScrollView *readingView(CGFloat height) {
     keyHelp.action = @selector(showKeyHelp:);
     keyHelp.toolTip = @"About SSH keys, host keys, and localhost";
     keyHelp.accessibilityLabel = @"SSH key help";
-    self.installButton = pushButton(@"Install Runberth…", self, @selector(installRunberth:));
-    // The server's state, a test's result, work under way, or a settings
-    // error: one line under the buttons, never an empty band.
-    self.statusIcon = [[NSImageView alloc] init];
-    self.statusIcon.symbolConfiguration =
-        [NSImageSymbolConfiguration configurationWithPointSize:NSFont.smallSystemFontSize weight:NSFontWeightMedium];
-    // The line beside it says the same in words.
-    self.statusIcon.accessibilityElement = NO;
-    self.errorLine = statusLine(300);
-    self.statusAction = [NSButton buttonWithTitle:@"Show Activity…" target:self action:@selector(openActivity:)];
-    self.statusAction.bordered = NO;
-    self.statusAction.font = [NSFont systemFontOfSize:NSFont.smallSystemFontSize];
-    self.statusAction.contentTintColor = NSColor.linkColor;
-    self.statusAction.hidden = YES;
-    NSStackView *statusRow = row(@[ self.statusIcon, self.errorLine, self.statusAction ]);
-    statusRow.spacing = 5;
+    // The server's state in a tinted panel: what the app knows, with the
+    // test and the install or update beside it.
+    FilledButton *install = [FilledButton buttonWithTitle:@"Install Runberth…"
+                                                   target:self
+                                                   action:@selector(installRunberth:)];
+    install.bezelStyle = NSBezelStyleRounded;
+    self.installButton = install;
+    NSView *state = [self serverStatePanel];
     NSGridView *grid = form(@[
         @[ @"Host:", self.host ],
         @[ @"User:", self.user ],
         @[ @"Port:", self.port ],
         @[ @"SSH key:", column(@[ row(@[ self.key, pushButton(@"Choose…", self, @selector(chooseKey:)) ]),
                                   row(@[ keyNote, keyHelp ]) ]) ],
-        NSNull.null,
-        @[ @"", row(@[ pushButton(@"Test Connection", tray, @selector(testConnection:)), self.installButton ]) ],
-        @[ @"", statusRow ],
     ]);
-    NSBox *line = [[NSBox alloc] init];
-    line.boxType = NSBoxSeparator;
     NSView *cleanup = [self cleanupSection];
-    NSStackView *stack = column(@[ grid, line, cleanup ]);
-    stack.spacing = 18;
-    // The line and the cleanup section span the form, so the red button's
-    // right edge lines up with the Choose… button's.
+    NSStackView *stack = column(@[ grid, state, cleanup ]);
+    stack.spacing = 14;
+    stack.alignment = NSLayoutAttributeCenterX;
+    [stack setCustomSpacing:20 afterView:grid];
+    // The panels share a width wide enough for a title beside both buttons,
+    // centred under the form.
     [NSLayoutConstraint activateConstraints:@[
-        [line.widthAnchor constraintEqualToAnchor:grid.widthAnchor],
-        [cleanup.widthAnchor constraintEqualToAnchor:grid.widthAnchor],
+        [state.widthAnchor constraintEqualToConstant:504],
+        [cleanup.widthAnchor constraintEqualToConstant:504],
     ]];
     return stack;
+}
+/* The panel that says what the app knows about the server: an icon, or the
+ * ring while work runs, a title, a line with the version or the reason and
+ * the server, and Test Connection and Install or Update beside them. */
+- (NSView *)serverStatePanel {
+    self.stateIcon = [[NSImageView alloc] init];
+    self.stateIcon.symbolConfiguration = [NSImageSymbolConfiguration configurationWithPointSize:20
+                                                                                       weight:NSFontWeightRegular];
+    self.stateSpinner = [[RingSpinner alloc] initWithFrame:NSMakeRect(0, 0, 20, 20)];
+    NSView *slot = [[NSView alloc] init];
+    for (NSView *part in @[ self.stateIcon, self.stateSpinner ]) {
+        part.translatesAutoresizingMaskIntoConstraints = NO;
+        [slot addSubview:part];
+        [NSLayoutConstraint activateConstraints:@[
+            [part.centerXAnchor constraintEqualToAnchor:slot.centerXAnchor],
+            [part.centerYAnchor constraintEqualToAnchor:slot.centerYAnchor],
+        ]];
+    }
+    [NSLayoutConstraint activateConstraints:@[
+        [self.stateSpinner.widthAnchor constraintEqualToConstant:20],
+        [self.stateSpinner.heightAnchor constraintEqualToConstant:20],
+        [slot.widthAnchor constraintEqualToConstant:24],
+        [slot.heightAnchor constraintEqualToConstant:24],
+    ]];
+    // Two lines rather than cut short, as a long title beside both buttons.
+    self.stateTitle = [NSTextField wrappingLabelWithString:@""];
+    self.stateTitle.font = [NSFont systemFontOfSize:14 weight:NSFontWeightSemibold];
+    self.stateTitle.maximumNumberOfLines = 2;
+    self.stateDetail = [NSTextField labelWithString:@""];
+    self.stateDetail.font = [NSFont systemFontOfSize:12];
+    self.stateDetail.textColor = NSColor.secondaryLabelColor;
+    self.stateDetail.lineBreakMode = NSLineBreakByTruncatingTail;
+    // The title keeps its words; the line beneath gives way, whole on hover.
+    [self.stateTitle setContentCompressionResistancePriority:NSLayoutPriorityDefaultHigh
+                                              forOrientation:NSLayoutConstraintOrientationHorizontal];
+    [self.stateDetail setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow
+                                               forOrientation:NSLayoutConstraintOrientationHorizontal];
+    self.statusAction = [NSButton buttonWithTitle:@"Show Activity…" target:self action:@selector(openActivity:)];
+    self.statusAction.bordered = NO;
+    self.statusAction.font = [NSFont systemFontOfSize:12];
+    self.statusAction.contentTintColor = NSColor.linkColor;
+    self.statusAction.hidden = YES;
+    NSStackView *detail = row(@[ self.stateDetail, self.statusAction ]);
+    detail.spacing = 4;
+    NSStackView *texts = column(@[ self.stateTitle, detail ]);
+    texts.spacing = 3;
+    // The words take all the width the buttons leave.
+    [texts setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
+    NSButton *test = pushButton(@"Test Connection", tray, @selector(testConnection:));
+    NSStackView *content = row(@[ slot, texts, test, self.installButton ]);
+    content.spacing = 10;
+    content.alignment = NSLayoutAttributeCenterY;
+    [content setCustomSpacing:12 afterView:slot];
+    for (NSButton *button in @[ test, self.installButton ])
+        [button setContentCompressionResistancePriority:NSLayoutPriorityRequired
+                                         forOrientation:NSLayoutConstraintOrientationHorizontal];
+
+    self.statePanel = [[NSBox alloc] init];
+    self.statePanel.boxType = NSBoxCustom;
+    self.statePanel.titlePosition = NSNoTitle;
+    self.statePanel.borderWidth = 1;
+    self.statePanel.cornerRadius = 10;
+    self.statePanel.contentViewMargins = NSZeroSize;
+    content.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.statePanel.contentView addSubview:content];
+    [NSLayoutConstraint activateConstraints:@[
+        [content.topAnchor constraintEqualToAnchor:self.statePanel.contentView.topAnchor constant:14],
+        [content.bottomAnchor constraintEqualToAnchor:self.statePanel.contentView.bottomAnchor constant:-14],
+        [content.leadingAnchor constraintEqualToAnchor:self.statePanel.contentView.leadingAnchor constant:14],
+        [content.trailingAnchor constraintEqualToAnchor:self.statePanel.contentView.trailingAnchor constant:-14],
+    ]];
+    return self.statePanel;
 }
 /* Cleanup, which cannot be undone: a tinted red panel with a warning and
  * what it removes, beside a red button. The dialog it opens shows the
@@ -1291,6 +1364,10 @@ static NSScrollView *readingView(CGFloat height) {
     icon.symbolConfiguration = [NSImageSymbolConfiguration configurationWithPointSize:17
                                                                                weight:NSFontWeightSemibold];
     icon.contentTintColor = errorColor();
+    [icon setContentCompressionResistancePriority:NSLayoutPriorityRequired
+                                   forOrientation:NSLayoutConstraintOrientationHorizontal];
+    [icon setContentCompressionResistancePriority:NSLayoutPriorityRequired
+                                   forOrientation:NSLayoutConstraintOrientationVertical];
     NSTextField *warning = [NSTextField labelWithString:@"Remove Runberth from the server"];
     warning.font = [NSFont systemFontOfSize:NSFont.systemFontSize weight:NSFontWeightSemibold];
     NSStackView *heading = row(@[ icon, warning ]);
@@ -1313,7 +1390,9 @@ static NSScrollView *readingView(CGFloat height) {
     self.cleanupReason.textColor = NSColor.secondaryLabelColor;
     self.cleanupReason.preferredMaxLayoutWidth = 300;
     self.cleanupReason.hidden = YES;
-    [lines addObject:self.cleanupReason];
+    // A line sets the reason apart from what cleanup removes.
+    self.cleanupReasonRule = ruleLine();
+    self.cleanupReasonRule.hidden = YES;
     NSStackView *text = column(lines);
     text.spacing = 5;
     [text setCustomSpacing:8 afterView:heading];
@@ -1323,8 +1402,10 @@ static NSScrollView *readingView(CGFloat height) {
 
     // The same words as the sheet's button: the ellipsis says this one asks
     // first.
-    CleanupButton *button = [CleanupButton buttonWithTitle:@"Remove Runberth…" target:self action:@selector(cleanup:)];
+    FilledButton *button = [FilledButton buttonWithTitle:@"Remove Runberth…" target:self action:@selector(cleanup:)];
     button.label = @"Remove Runberth…";
+    button.fill = errorColor();
+    button.destructive = YES;
     button.bezelStyle = NSBezelStyleRounded;
     self.cleanupButton = button;
     [self.cleanupButton setContentHuggingPriority:NSLayoutPriorityRequired
@@ -1332,10 +1413,19 @@ static NSScrollView *readingView(CGFloat height) {
     NSView *spacer = [[NSView alloc] init];
     [spacer setContentHuggingPriority:NSLayoutPriorityDefaultLow
                        forOrientation:NSLayoutConstraintOrientationHorizontal];
-    NSStackView *section = [NSStackView stackViewWithViews:@[ text, spacer, self.cleanupButton ]];
-    section.alignment = NSLayoutAttributeTop;
+    NSStackView *top = [NSStackView stackViewWithViews:@[ text, spacer, self.cleanupButton ]];
+    top.alignment = NSLayoutAttributeTop;
     // The button level with the warning's line.
     [self.cleanupButton.centerYAnchor constraintEqualToAnchor:heading.centerYAnchor].active = YES;
+    // Below, across the panel, the line and the reason it is unavailable.
+    NSStackView *section = column(@[ top, self.cleanupReasonRule, self.cleanupReason ]);
+    section.spacing = 8;
+    [NSLayoutConstraint activateConstraints:@[
+        [top.widthAnchor constraintEqualToAnchor:section.widthAnchor],
+        [self.cleanupReasonRule.leadingAnchor constraintEqualToAnchor:warning.leadingAnchor],
+        [self.cleanupReasonRule.trailingAnchor constraintEqualToAnchor:section.trailingAnchor],
+        [self.cleanupReason.leadingAnchor constraintEqualToAnchor:warning.leadingAnchor],
+    ]];
 
     // A faint wash of the red, edged in it, in light and dark mode alike.
     NSBox *panel = [[NSBox alloc] init];
@@ -1355,8 +1445,7 @@ static NSScrollView *readingView(CGFloat height) {
     // Red while cleanup is available, grey while not.
     button.panel = panel;
     button.icon = icon;
-    button.heading = warning;
-    button.enabled = YES;
+        button.enabled = YES;
     return panel;
 }
 - (NSView *)github {
@@ -1635,19 +1724,38 @@ static NSString *const CommandLinePath = @"/usr/local/bin/runberth";
     NSString *state = self.serverState[@"state"];
     return [state isEqualToString:@"installed"] || [state isEqualToString:@"unavailable"];
 }
-- (void)showServerLine:(NSString *)text symbol:(NSString *)symbol color:(NSColor *)color activity:(BOOL)activity {
-    setStatus(self.errorLine, text, YES);
-    self.errorLine.textColor = color == NSColor.secondaryLabelColor || !color ? NSColor.secondaryLabelColor
-                                                                            : color;
-    self.statusIcon.image = symbol ? [NSImage imageWithSystemSymbolName:symbol accessibilityDescription:nil] : nil;
-    self.statusIcon.contentTintColor = color;
-    self.statusIcon.hidden = symbol == nil;
+/* The state panel: `tint` colours its wash, edge, and symbol, or leaves it
+ * neutral when nil; `spinning` shows the ring instead of a symbol. */
+- (void)showServerState:(NSString *)title
+                 detail:(NSString *)detail
+                 symbol:(NSString *)symbol
+                   tint:(NSColor *)tint
+               spinning:(BOOL)spinning
+               activity:(BOOL)activity {
+    NSString *target = self.host.stringValue.length
+                           ? [NSString stringWithFormat:@"%@@%@", self.user.stringValue.length ? self.user.stringValue
+                                                                                              : @"ubuntu",
+                                                        self.host.stringValue]
+                           : @"";
+    self.stateTitle.stringValue = title;
+    NSString *line = detail.length && target.length ? [NSString stringWithFormat:@"%@ · %@", detail, target]
+                                                    : detail.length ? detail : target;
+    self.stateDetail.stringValue = line;
+    self.stateDetail.toolTip = line.length ? line : nil;
+    self.stateIcon.image = symbol ? [NSImage imageWithSystemSymbolName:symbol accessibilityDescription:nil] : nil;
+    self.stateIcon.contentTintColor = tint ?: NSColor.secondaryLabelColor;
+    self.stateIcon.hidden = spinning || symbol == nil;
+    self.stateSpinner.spinning = spinning;
     self.statusAction.hidden = !activity;
+    self.statePanel.fillColor = tint ? [tint colorWithAlphaComponent:0.08] : [NSColor.labelColor colorWithAlphaComponent:0.05];
+    self.statePanel.borderColor = tint ? [tint colorWithAlphaComponent:0.3] : NSColor.separatorColor;
+    // VoiceOver reads the panel as its title and line.
+    self.statePanel.accessibilityLabel = [NSString stringWithFormat:@"%@. %@", title, line];
 }
-/* The Server tab from what is known: the line under the buttons, which of
- * Install Runberth… and Update Server… the button is, and whether cleanup
- * is available, with why not. In order: a settings error, work under way,
- * the connection test's result, then the server's state. */
+/* The Server tab from what is known: the state panel, which of Install
+ * Runberth… and Update Server… its button is, and whether cleanup is
+ * available, with why not. In order: a settings error, work under way, the
+ * connection test's result, then the server's state. */
 - (void)refreshServer {
     NSString *state = self.serverState[@"state"];
     NSString *detail = self.serverState[@"detail"] ?: @"";
@@ -1655,57 +1763,74 @@ static NSString *const CommandLinePath = @"/usr/local/bin/runberth";
     for (NSDictionary *activity in self.activities)
         if ([activity[@"running"] boolValue])
             running = activity;
+    // A test's result reads as the state it found.
+    NSString *tested = nil;
+    if ([latest[@"key"] isEqualToString:@"test"] && ![latest[@"running"] boolValue]) {
+        NSString *result = latest[@"result"] ?: @"";
+        NSRange colon = [result rangeOfString:@": "];
+        tested = colon.location == NSNotFound ? result : [result substringFromIndex:NSMaxRange(colon)];
+        if ([latest[@"notice"] boolValue])
+            state = @"absent";
+        else if (![latest[@"ok"] boolValue])
+            state = @"failed";
+    }
 
     if (self.settingsError.length) {
-        [self showServerLine:self.settingsError
-                      symbol:@"exclamationmark.triangle.fill"
-                       color:errorColor()
-                    activity:NO];
+        [self showServerState:@"Check the server settings"
+                       detail:self.settingsError
+                       symbol:@"exclamationmark.triangle.fill"
+                         tint:errorColor()
+                     spinning:NO
+                     activity:NO];
     } else if (running) {
         NSString *key = running[@"key"];
         BOOL mutation = [key isEqualToString:@"install"] || [key isEqualToString:@"cleanup"];
-        [self showServerLine:[NSString stringWithFormat:@"%@…", running[@"title"]]
-                      symbol:@"clock"
-                       color:NSColor.secondaryLabelColor
-                    activity:mutation];
-    } else if ([latest[@"key"] isEqualToString:@"test"]) {
-        BOOL ok = [latest[@"ok"] boolValue], notice = [latest[@"notice"] boolValue];
-        [self showServerLine:latest[@"result"] ?: @""
-                      symbol:notice ? @"info.circle.fill" : ok ? @"checkmark.circle.fill" : @"xmark.circle.fill"
-                       color:notice ? NSColor.controlAccentColor : ok ? successColor() : errorColor()
-                    activity:NO];
+        [self showServerState:[NSString stringWithFormat:@"%@…", running[@"title"]]
+                       detail:@""
+                       symbol:nil
+                         tint:nil
+                     spinning:YES
+                     activity:mutation];
+    } else if ([state isEqualToString:@"failed"]) {
+        [self showServerState:@"Couldn't connect" detail:tested symbol:@"xmark.circle.fill" tint:errorColor()
+                     spinning:NO activity:NO];
     } else if ([state isEqualToString:@"installed"]) {
-        [self showServerLine:[NSString stringWithFormat:@"Installed · Runberth %@", self.serverState[@"version"]]
-                      symbol:@"checkmark.circle.fill"
-                       color:successColor()
-                    activity:NO];
+        NSString *version = [NSString stringWithFormat:@"Runberth %@", self.serverState[@"version"] ?: @""];
+        [self showServerState:@"Installed on the server"
+                       detail:tested.length && [tested hasPrefix:@"Runberth"] ? tested : version
+                       symbol:@"checkmark.circle.fill"
+                         tint:successColor()
+                     spinning:NO
+                     activity:NO];
     } else if ([state isEqualToString:@"absent"]) {
-        [self showServerLine:@"Connected · Runberth is not installed"
-                      symbol:@"info.circle.fill"
-                       color:NSColor.controlAccentColor
-                    activity:NO];
+        [self showServerState:@"Connected to the server"
+                       detail:@"Runberth is not installed yet"
+                       symbol:@"info.circle.fill"
+                         tint:NSColor.controlAccentColor
+                     spinning:NO
+                     activity:NO];
     } else if ([state isEqualToString:@"unavailable"]) {
-        [self showServerLine:[@"Runberth status unavailable: " stringByAppendingString:detail]
-                      symbol:@"exclamationmark.triangle.fill"
-                       color:warningColor()
-                    activity:NO];
+        [self showServerState:@"Status unavailable" detail:detail symbol:@"exclamationmark.triangle.fill"
+                         tint:warningColor() spinning:NO activity:NO];
     } else if ([state isEqualToString:@"unreachable"]) {
-        [self showServerLine:[@"Unreachable: " stringByAppendingString:detail]
-                      symbol:@"xmark.circle.fill"
-                       color:errorColor()
-                    activity:NO];
+        [self showServerState:@"Can't reach the server" detail:detail symbol:@"xmark.circle.fill" tint:errorColor()
+                     spinning:NO activity:NO];
     } else if ([state isEqualToString:@"none"]) {
-        [self showServerLine:@"Enter the server's host to connect." symbol:nil color:nil activity:NO];
+        [self showServerState:@"No server set" detail:@"Enter the host above" symbol:nil tint:nil spinning:NO
+                     activity:NO];
     } else {
-        [self showServerLine:@"Checking the server…" symbol:nil color:nil activity:NO];
+        [self showServerState:@"Checking the server…" detail:@"" symbol:nil tint:nil spinning:YES activity:NO];
     }
 
     // Install on a server without Runberth; update one that has it, which
     // also fixes a missing sudoers rule or a server too old for the app.
     BOOL has = [self serverHasRunberth];
-    self.installButton.title = has ? @"Update Server…" : @"Install Runberth…";
-    self.installButton.enabled = !self.installRunning && !self.cleanupRunning &&
-                                 (has || [state isEqualToString:@"absent"]);
+    FilledButton *install = (FilledButton *)self.installButton;
+    install.label = has ? @"Update Server…" : @"Install Runberth…";
+    // Installing is the next step on a server without Runberth: filled in
+    // the accent colour then, an ordinary button otherwise.
+    install.fill = [state isEqualToString:@"absent"] ? NSColor.controlAccentColor : nil;
+    install.enabled = !self.installRunning && !self.cleanupRunning && (has || [state isEqualToString:@"absent"]);
 
     NSString *reason = nil;
     if (self.cleanupRunning)
@@ -1713,7 +1838,7 @@ static NSString *const CommandLinePath = @"/usr/local/bin/runberth";
     else if (self.installRunning)
         reason = @"Available once the install or update ends.";
     else if ([state isEqualToString:@"absent"])
-        reason = @"Runberth is not installed on this server.";
+        reason = @"Runberth is not installed on this server yet.";
     else if ([state isEqualToString:@"unreachable"])
         reason = @"Available once the server answers.";
     else if (![self serverHasRunberth])
@@ -1721,6 +1846,7 @@ static NSString *const CommandLinePath = @"/usr/local/bin/runberth";
     self.cleanupButton.enabled = reason == nil;
     self.cleanupReason.stringValue = reason ?: @"";
     self.cleanupReason.hidden = reason == nil;
+    self.cleanupReasonRule.hidden = reason == nil;
 }
 - (void)openActivity:(id)sender {
     [activityWindow() showActivity:nil];
@@ -1977,17 +2103,20 @@ static NSString *shellQuoted(NSString *path) {
     rawRow.spacing = 4;
     [parts addObjectsFromArray:@[ rawRow, raw ]];
 
-    // Side by side at the right: Cancel, which Return and Escape choose,
-    // and Remove Runberth, a destructive button only a click chooses.
+    // Side by side at the right: Cancel, which Escape chooses, and Remove
+    // Runberth, which only a click chooses. Neither is the Return default,
+    // so Cancel is not drawn in the accent colour and Return does nothing.
     NSButton *cancel = pushButton(@"Cancel", self, @selector(endCleanupSheet:));
     cancel.tag = NSModalResponseCancel;
-    cancel.keyEquivalent = @"\r";
+    cancel.keyEquivalent = @"\033";
     // Red, as the panel's button that opened it.
-    CleanupButton *remove = [CleanupButton buttonWithTitle:@"Remove Runberth"
+    FilledButton *remove = [FilledButton buttonWithTitle:@"Remove Runberth"
                                                     target:self
                                                     action:@selector(endCleanupSheet:)];
     remove.bezelStyle = NSBezelStyleRounded;
     remove.label = @"Remove Runberth";
+    remove.fill = errorColor();
+    remove.destructive = YES;
     remove.tag = NSModalResponseOK;
     remove.enabled = YES;
     NSView *gap = [[NSView alloc] init];
