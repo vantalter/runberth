@@ -54,6 +54,9 @@ static SPARKLE: AtomicBool = AtomicBool::new(false);
 /// Whether the server in the settings has Runberth: 1 yes, 0 no, -1 not
 /// known, as while it does not answer. Settings enables Install with it.
 static INSTALLED: AtomicI32 = AtomicI32::new(-1);
+/// The server's state as Settings' Server tab last heard it, sent again
+/// only when it changes.
+static SERVER_STATE: Mutex<Option<serde_json::Value>> = Mutex::new(None);
 /// An install handed to Terminal, because sudo asked for a password: it
 /// ends once the server has Runberth.
 static INSTALLING_IN_TERMINAL: Mutex<Option<(activity::Handle, Change)>> = Mutex::new(None);
@@ -252,6 +255,8 @@ pub unsafe extern "C" fn runberth_app_event(kind: *const c_char, value: *const c
                 );
             }
         }
+        // Settings' Update Server…, as the menu's.
+        "update-server" => perform(Action::UpdateServer),
         "install-server" => match install_arguments(&value) {
             Ok(args) => in_background(move || install_in_app(&args)),
             Err(error) => native::settings_status(
@@ -756,6 +761,7 @@ fn show_settings() {
         "path": path.display().to_string(),
         "error": error,
         "installed": INSTALLED.load(Ordering::Relaxed),
+        "server_state": SERVER_STATE.lock().ok().and_then(|state| state.clone()),
         "activities": activity_lines(),
     });
     native::show_settings(&window.to_string());
@@ -763,6 +769,19 @@ fn show_settings() {
 
 /// Removes Runberth from the server, as an activity with its steps: each line
 /// the server prints names one, or apt's package.
+/// What Settings' Server tab says about the server: {"state": "installed",
+/// "version"}, "absent", "unavailable" or "unreachable" with a "detail",
+/// or "none" without a server set.
+fn server_state(result: Option<&Result<server::Status, server::Fault>>) -> serde_json::Value {
+    match result {
+        None => json!({"state": "none"}),
+        Some(Ok(status)) => json!({"state": "installed", "version": status.version}),
+        Some(Err(server::Fault::NotInstalled)) => json!({"state": "absent"}),
+        Some(Err(server::Fault::Unavailable(detail))) => json!({"state": "unavailable", "detail": detail}),
+        Some(Err(server::Fault::Unreachable(detail))) => json!({"state": "unreachable", "detail": detail}),
+    }
+}
+
 /// The server's cleanup plan, read without changing anything, and the
 /// server it came from.
 fn read_plan() -> Result<(config::Server, String), String> {
@@ -1128,6 +1147,14 @@ impl Poller {
         if INSTALLED.swap(installed, Ordering::Relaxed) != installed {
             native::settings_status(&json!({"installed": installed}).to_string());
         }
+        let state = server_state(result.as_ref());
+        let changed = SERVER_STATE
+            .lock()
+            .map(|mut last| last.replace(state.clone()).as_ref() != Some(&state))
+            .unwrap_or(false);
+        if changed {
+            native::settings_status(&json!({"server_state": state}).to_string());
+        }
         // A change handed to Terminal ends once the server shows it.
         if let Some(Ok(status)) = &result {
             let finished = INSTALLING_IN_TERMINAL.lock().ok().and_then(|mut pending| {
@@ -1416,6 +1443,29 @@ mod tests {
             .server()
             .unwrap()
             .clone()
+    }
+
+    #[test]
+    fn settings_hear_each_server_state_with_its_details() {
+        let status =
+            server::Status::parse(r#"{"format": 1, "version": "0.2.5", "mode": "on-demand"}"#).unwrap();
+        assert_eq!(server_state(None), json!({"state": "none"}));
+        assert_eq!(
+            server_state(Some(&Ok(status))),
+            json!({"state": "installed", "version": "0.2.5"})
+        );
+        assert_eq!(
+            server_state(Some(&Err(server::Fault::NotInstalled))),
+            json!({"state": "absent"})
+        );
+        assert_eq!(
+            server_state(Some(&Err(server::Fault::Unreachable("timed out".into())))),
+            json!({"state": "unreachable", "detail": "timed out"})
+        );
+        assert_eq!(
+            server_state(Some(&Err(server::Fault::Unavailable("too old".into())))),
+            json!({"state": "unavailable", "detail": "too old"})
+        );
     }
 
     #[test]

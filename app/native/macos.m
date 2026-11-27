@@ -631,7 +631,7 @@ static NSString *shortTitle(NSString *title) {
         dot = self.notice ? NSColor.tertiaryLabelColor : self.succeeded ? successColor() : errorColor();
     } else if (!self.heard) {
         status = @"Waiting for output";
-    } else if (now - self.heard.longValue < 5) {
+    } else if (now - self.heard.longValue < 3) {
         status = @"Receiving output";
         dot = successColor();
     } else {
@@ -771,11 +771,14 @@ static NSString *shortTitle(NSString *title) {
         self.bar.doubleValue = ([progress[0] doubleValue] - 1) / [progress[1] doubleValue];
         NSString *step = activity[@"step"] ?: @"";
         self.stepName.stringValue = step.length ? [step stringByAppendingString:@"…"] : @"";
+        self.stepName.font = [NSFont systemFontOfSize:12];
         self.stepName.textColor = NSColor.secondaryLabelColor;
         self.stepCount.stringValue = [NSString stringWithFormat:@"Step %@ of %@", progress[0], progress[1]];
     } else {
         self.stepName.stringValue = reason;
         self.stepName.textColor = ok ? NSColor.secondaryLabelColor : errorColor();
+        // A reason is read, not glanced at: a size up from a step's name.
+        self.stepName.font = [NSFont systemFontOfSize:13];
     }
     self.stepName.toolTip = self.stepName.stringValue.length ? self.stepName.stringValue : nil;
     self.progress.hidden = !stepped && reason.length == 0;
@@ -822,8 +825,6 @@ static NSString *shortTitle(NSString *title) {
 @property NSTextField *empty;
 @property NSMutableDictionary<NSNumber *, ActivityEntry *> *entries;
 @property NSArray<NSDictionary *> *activities;
-/* Work Settings just started, by its key: the window opens when it shows. */
-@property NSString *awaited;
 /* Ticks the running entries' timers each second while the window shows. */
 @property NSTimer *clock;
 /* The height the entries asked for last; the window refits only when it
@@ -896,15 +897,6 @@ static NSString *shortTitle(NSString *title) {
 }
 - (void)update:(NSArray<NSDictionary *> *)activities {
     self.activities = activities;
-    if (self.awaited) {
-        for (NSDictionary *activity in activities) {
-            if ([activity[@"running"] boolValue] && [activity[@"key"] isEqualToString:self.awaited]) {
-                self.awaited = nil;
-                [self showActivity:activity[@"id"]];
-                return;
-            }
-        }
-    }
     if (self.window.visible)
         [self redraw];
 }
@@ -1003,8 +995,8 @@ static ActivityWindow *activityWindow(void) {
 
 /* Clean Up…, a native destructive button, in a red-edged panel. While
  * cleanup is unavailable, as on a server without Runberth, the button is
- * disabled and the panel, its icon, and its heading turn grey, so nothing
- * faint stays red. */
+ * disabled and the panel and its icon turn grey; the text stays readable,
+ * with the reason beneath it. */
 @interface CleanupButton : NSButton
 @property(weak) NSBox *panel;
 @property(weak) NSImageView *icon;
@@ -1018,7 +1010,6 @@ static ActivityWindow *activityWindow(void) {
     self.panel.fillColor = enabled ? [tint colorWithAlphaComponent:0.07] : NSColor.quaternaryLabelColor;
     self.panel.borderColor = enabled ? [tint colorWithAlphaComponent:0.35] : NSColor.separatorColor;
     self.icon.contentTintColor = tint;
-    self.heading.textColor = enabled ? NSColor.labelColor : NSColor.secondaryLabelColor;
 }
 @end
 
@@ -1095,10 +1086,9 @@ static NSScrollView *readingView(CGFloat height) {
 /* The rows that only Sparkle can fill: the check interval and last check. */
 @property NSArray<NSGridRow *> *sparkleRows;
 @property NSTextField *tokenState, *loginNote, *version, *settingsPath;
-/* Install Runberth…, enabled unless the server is known to have Runberth. */
+/* Install Runberth… on a server without Runberth, Update Server… on one
+ * with it; see refreshServer. */
 @property NSButton *installButton;
-/* Whether the server has Runberth: 1 yes, 0 no, -1 not known. */
-@property int serverInstalled;
 /* The install options in their sheet. */
 @property NSPopUpButton *installSwap;
 @property NSButton *installOnDemand;
@@ -1120,9 +1110,18 @@ static NSScrollView *readingView(CGFloat height) {
 @property(copy) void (^rawPlanToggle)(BOOL open);
 /* Whether an install or a cleanup runs, which keeps its button off. */
 @property BOOL installRunning, cleanupRunning;
-/* A settings error, such as a host that is not one, under the Server
- * form until an edit fixes it. */
+/* Under the Server form's buttons: a symbol, a line, and Show Activity…
+ * while an install or cleanup runs. */
 @property NSTextField *errorLine;
+@property NSImageView *statusIcon;
+@property NSButton *statusAction;
+/* A settings error, such as a host that is not one, until an edit fixes
+ * it; it comes first on that line. */
+@property NSString *settingsError;
+/* What the server last said, from Rust: {"state", "version", "detail"}. */
+@property NSDictionary *serverState;
+/* Under the cleanup panel's bullets, why it is unavailable. */
+@property NSTextField *cleanupReason;
 /* The activities Rust sent last, for the buttons they keep off. */
 @property NSArray<NSDictionary *> *activities;
 @property NSTimer *saveTimer;
@@ -1135,20 +1134,37 @@ static NSScrollView *readingView(CGFloat height) {
     self.port = textField(@"22", 70, self);
     self.key = textField(@"~/.ssh/id_ed25519", 260, self);
     NSTextField *keyNote = noteLabel();
-    keyNote.stringValue = @"Leave empty to use your SSH agent and ~/.ssh/config. For localhost on port 22 "
-                          @"the app runs Runberth on this computer, without SSH. The server's host key "
-                          @"must already be known: connect once with ssh first.";
+    keyNote.stringValue = @"Leave empty to use your SSH agent and configuration.";
+    // The rest of the SSH details, on request.
+    NSButton *keyHelp = [[NSButton alloc] init];
+    keyHelp.bezelStyle = NSBezelStyleHelpButton;
+    keyHelp.title = @"";
+    keyHelp.target = self;
+    keyHelp.action = @selector(showKeyHelp:);
+    keyHelp.toolTip = @"About SSH keys, host keys, and localhost";
     self.installButton = pushButton(@"Install Runberth…", self, @selector(installRunberth:));
-    self.errorLine = statusLine(360);
+    // The server's state, a test's result, work under way, or a settings
+    // error: one line under the buttons, never an empty band.
+    self.statusIcon = [[NSImageView alloc] init];
+    self.statusIcon.symbolConfiguration =
+        [NSImageSymbolConfiguration configurationWithPointSize:NSFont.smallSystemFontSize weight:NSFontWeightMedium];
+    self.errorLine = statusLine(300);
+    self.statusAction = [NSButton buttonWithTitle:@"Show Activity…" target:self action:@selector(openActivity:)];
+    self.statusAction.bordered = NO;
+    self.statusAction.font = [NSFont systemFontOfSize:NSFont.smallSystemFontSize];
+    self.statusAction.contentTintColor = NSColor.linkColor;
+    self.statusAction.hidden = YES;
+    NSStackView *statusRow = row(@[ self.statusIcon, self.errorLine, self.statusAction ]);
+    statusRow.spacing = 5;
     NSGridView *grid = form(@[
         @[ @"Host:", self.host ],
         @[ @"User:", self.user ],
         @[ @"Port:", self.port ],
         @[ @"SSH key:", column(@[ row(@[ self.key, pushButton(@"Choose…", self, @selector(chooseKey:)) ]),
-                                  keyNote ]) ],
+                                  row(@[ keyNote, keyHelp ]) ]) ],
         NSNull.null,
         @[ @"", row(@[ pushButton(@"Test Connection", tray, @selector(testConnection:)), self.installButton ]) ],
-        @[ @"", self.errorLine ],
+        @[ @"", statusRow ],
     ]);
     NSBox *line = [[NSBox alloc] init];
     line.boxType = NSBoxSeparator;
@@ -1173,7 +1189,7 @@ static NSScrollView *readingView(CGFloat height) {
     icon.symbolConfiguration = [NSImageSymbolConfiguration configurationWithPointSize:17
                                                                                weight:NSFontWeightSemibold];
     icon.contentTintColor = errorColor();
-    NSTextField *warning = [NSTextField labelWithString:@"Warning: This action is destructive."];
+    NSTextField *warning = [NSTextField labelWithString:@"Remove Runberth from the server"];
     warning.font = [NSFont systemFontOfSize:NSFont.systemFontSize weight:NSFontWeightSemibold];
     NSStackView *heading = row(@[ icon, warning ]);
     heading.spacing = 10;
@@ -1182,12 +1198,20 @@ static NSScrollView *readingView(CGFloat height) {
              @"Removes every runner and its GitHub registration.",
              @"Deletes runner accounts and caches.",
              @"Removes the packages and swap Runberth added.",
+             @"Can't be undone.",
          ]) {
         NSTextField *bullet = [NSTextField labelWithString:[@"•  " stringByAppendingString:removed]];
         bullet.font = [NSFont systemFontOfSize:12];
         bullet.textColor = NSColor.secondaryLabelColor;
         [lines addObject:bullet];
     }
+    // Why Clean Up… is unavailable, when it is.
+    self.cleanupReason = [NSTextField wrappingLabelWithString:@""];
+    self.cleanupReason.font = [NSFont systemFontOfSize:12];
+    self.cleanupReason.textColor = NSColor.secondaryLabelColor;
+    self.cleanupReason.preferredMaxLayoutWidth = 300;
+    self.cleanupReason.hidden = YES;
+    [lines addObject:self.cleanupReason];
     NSStackView *text = column(lines);
     text.spacing = 5;
     [text setCustomSpacing:8 afterView:heading];
@@ -1469,7 +1493,7 @@ static NSString *const CommandLinePath = @"/usr/local/bin/runberth";
     else
         setStatus(self.commandLineStatus, @"Adds /usr/local/bin/runberth, linked to this app", YES);
 }
-/* While an install or a cleanup runs, its button stays off. */
+/* The work under way, which keeps the Server tab's buttons off. */
 - (void)showActivities:(NSArray<NSDictionary *> *)activities {
     self.activities = activities;
     BOOL installing = NO, cleaning = NO;
@@ -1479,17 +1503,130 @@ static NSString *const CommandLinePath = @"/usr/local/bin/runberth";
         installing |= [activity[@"key"] isEqualToString:@"install"];
         cleaning |= [activity[@"key"] isEqualToString:@"cleanup"];
     }
-    // Back on when it ends, unless the server does not need it.
-    if (self.installRunning && !installing)
-        self.installButton.enabled = self.serverInstalled != 1;
-    if (self.cleanupRunning && !cleaning)
-        self.cleanupButton.enabled = self.serverInstalled != 0;
     self.installRunning = installing;
     self.cleanupRunning = cleaning;
-    if (installing)
-        self.installButton.enabled = NO;
-    if (cleaning)
-        self.cleanupButton.enabled = NO;
+    [self refreshServer];
+}
+- (BOOL)serverHasRunberth {
+    NSString *state = self.serverState[@"state"];
+    return [state isEqualToString:@"installed"] || [state isEqualToString:@"unavailable"];
+}
+- (void)showServerLine:(NSString *)text symbol:(NSString *)symbol color:(NSColor *)color activity:(BOOL)activity {
+    setStatus(self.errorLine, text, YES);
+    self.errorLine.textColor = color == NSColor.secondaryLabelColor || !color ? NSColor.secondaryLabelColor
+                                                                            : color;
+    self.statusIcon.image = symbol ? [NSImage imageWithSystemSymbolName:symbol accessibilityDescription:nil] : nil;
+    self.statusIcon.contentTintColor = color;
+    self.statusIcon.hidden = symbol == nil;
+    self.statusAction.hidden = !activity;
+}
+/* The Server tab from what is known: the line under the buttons, which of
+ * Install Runberth… and Update Server… the button is, and whether cleanup
+ * is available, with why not. In order: a settings error, work under way,
+ * the connection test's result, then the server's state. */
+- (void)refreshServer {
+    NSString *state = self.serverState[@"state"];
+    NSString *detail = self.serverState[@"detail"] ?: @"";
+    NSDictionary *running = nil, *latest = self.activities.lastObject;
+    for (NSDictionary *activity in self.activities)
+        if ([activity[@"running"] boolValue])
+            running = activity;
+
+    if (self.settingsError.length) {
+        [self showServerLine:self.settingsError
+                      symbol:@"exclamationmark.triangle.fill"
+                       color:errorColor()
+                    activity:NO];
+    } else if (running) {
+        NSString *key = running[@"key"];
+        BOOL mutation = [key isEqualToString:@"install"] || [key isEqualToString:@"cleanup"];
+        [self showServerLine:[NSString stringWithFormat:@"%@…", running[@"title"]]
+                      symbol:@"clock"
+                       color:NSColor.secondaryLabelColor
+                    activity:mutation];
+    } else if ([latest[@"key"] isEqualToString:@"test"]) {
+        BOOL ok = [latest[@"ok"] boolValue], notice = [latest[@"notice"] boolValue];
+        [self showServerLine:latest[@"result"] ?: @""
+                      symbol:notice ? @"info.circle.fill" : ok ? @"checkmark.circle.fill" : @"xmark.circle.fill"
+                       color:notice ? NSColor.controlAccentColor : ok ? successColor() : errorColor()
+                    activity:NO];
+    } else if ([state isEqualToString:@"installed"]) {
+        [self showServerLine:[NSString stringWithFormat:@"Installed · Runberth %@", self.serverState[@"version"]]
+                      symbol:@"checkmark.circle.fill"
+                       color:successColor()
+                    activity:NO];
+    } else if ([state isEqualToString:@"absent"]) {
+        [self showServerLine:@"Connected · Runberth is not installed"
+                      symbol:@"info.circle.fill"
+                       color:NSColor.controlAccentColor
+                    activity:NO];
+    } else if ([state isEqualToString:@"unavailable"]) {
+        [self showServerLine:[@"Runberth status unavailable: " stringByAppendingString:detail]
+                      symbol:@"exclamationmark.triangle.fill"
+                       color:warningColor()
+                    activity:NO];
+    } else if ([state isEqualToString:@"unreachable"]) {
+        [self showServerLine:[@"Unreachable: " stringByAppendingString:detail]
+                      symbol:@"xmark.circle.fill"
+                       color:errorColor()
+                    activity:NO];
+    } else if ([state isEqualToString:@"none"]) {
+        [self showServerLine:@"Enter the server's host to connect." symbol:nil color:nil activity:NO];
+    } else {
+        [self showServerLine:@"Checking the server…" symbol:nil color:nil activity:NO];
+    }
+
+    // Install on a server without Runberth; update one that has it, which
+    // also fixes a missing sudoers rule or a server too old for the app.
+    BOOL has = [self serverHasRunberth];
+    self.installButton.title = has ? @"Update Server…" : @"Install Runberth…";
+    self.installButton.enabled = !self.installRunning && !self.cleanupRunning &&
+                                 (has || [state isEqualToString:@"absent"]);
+
+    NSString *reason = nil;
+    if (self.cleanupRunning)
+        reason = @"A cleanup is running.";
+    else if (self.installRunning)
+        reason = @"Available once the install or update ends.";
+    else if ([state isEqualToString:@"absent"])
+        reason = @"Runberth is not installed on this server.";
+    else if ([state isEqualToString:@"unreachable"])
+        reason = @"Available once the server answers.";
+    else if (![self serverHasRunberth])
+        reason = @"Available once the server's status is known.";
+    self.cleanupButton.enabled = reason == nil;
+    self.cleanupReason.stringValue = reason ?: @"";
+    self.cleanupReason.hidden = reason == nil;
+}
+- (void)openActivity:(id)sender {
+    [activityWindow() showActivity:nil];
+}
+/* The SSH details that do not fit under the field. */
+- (void)showKeyHelp:(NSButton *)sender {
+    NSTextField *text = [NSTextField
+        wrappingLabelWithString:@"Without a key, ssh uses your agent and ~/.ssh/config.\n\n"
+                                @"The server's host key must already be known: connect once with ssh first, "
+                                @"and check its fingerprint.\n\n"
+                                @"On Linux, localhost on port 22 runs Runberth on this computer, without SSH; "
+                                @"another port, as a virtual machine's, still uses SSH."];
+    text.font = [NSFont systemFontOfSize:NSFont.smallSystemFontSize];
+    text.preferredMaxLayoutWidth = 280;
+    NSViewController *controller = [[NSViewController alloc] init];
+    NSView *view = [[NSView alloc] init];
+    text.translatesAutoresizingMaskIntoConstraints = NO;
+    [view addSubview:text];
+    [NSLayoutConstraint activateConstraints:@[
+        [text.topAnchor constraintEqualToAnchor:view.topAnchor constant:12],
+        [text.bottomAnchor constraintEqualToAnchor:view.bottomAnchor constant:-12],
+        [text.leadingAnchor constraintEqualToAnchor:view.leadingAnchor constant:12],
+        [text.trailingAnchor constraintEqualToAnchor:view.trailingAnchor constant:-12],
+        [text.widthAnchor constraintEqualToConstant:280],
+    ]];
+    controller.view = view;
+    NSPopover *popover = [[NSPopover alloc] init];
+    popover.behavior = NSPopoverBehaviorTransient;
+    popover.contentViewController = controller;
+    [popover showRelativeToRect:sender.bounds ofView:sender preferredEdge:NSRectEdgeMaxY];
 }
 /* What the command line button did, for the menu and the Activity window, as
  * every other activity. */
@@ -1639,6 +1776,9 @@ static NSString *shellQuoted(NSString *path) {
     [self.window makeKeyAndOrderFront:nil];
     // Since macOS 14 an app cannot always activate itself; show the window anyway.
     [self.window orderFrontRegardless];
+    // No field is selected on opening, so a glance cannot overwrite the
+    // host; Tab moves to it.
+    [self.window makeFirstResponder:nil];
 }
 /* Updates the status lines that the dictionary names. */
 - (void)cleanup:(id)sender {
@@ -1761,10 +1901,11 @@ static NSString *shellQuoted(NSString *path) {
             self.rawPlanDisclosure = nil;
             if (response == NSModalResponseOK) {
                 self.cleanupButton.enabled = NO;
-                activityWindow().awaited = @"cleanup";
                 emit(@"cleanup-execute", @"");
+                // Confirmed: the work shows at once, not after its first line.
+                [activityWindow() showActivity:nil];
             } else {
-                self.cleanupButton.enabled = YES;
+                [self refreshServer];
             }
           }];
     [sheet makeFirstResponder:cancel];
@@ -1786,6 +1927,14 @@ static NSString *shellQuoted(NSString *path) {
         return;
     // Install the server the window shows, not an edit still being typed.
     [self save];
+    // Installed, or unreadable because too old or without its sudoers rule:
+    // Update Server… reinstalls this version, with no options to ask.
+    if ([self serverHasRunberth]) {
+        self.installButton.enabled = NO;
+        emit(@"update-server", @"");
+        [activityWindow() showActivity:nil];
+        return;
+    }
     NSAlert *alert = [[NSAlert alloc] init];
     alert.messageText = @"Install Runberth on the server";
     alert.informativeText =
@@ -1831,29 +1980,21 @@ static NSString *shellQuoted(NSString *path) {
                     };
                     NSData *json = [NSJSONSerialization dataWithJSONObject:choice options:0 error:NULL];
                     self.installButton.enabled = NO;
-                    activityWindow().awaited = @"install";
                     emit(@"install-server", [[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding]);
+                    [activityWindow() showActivity:nil];
                   }];
 }
 - (void)status:(NSDictionary *)state {
     if (state[@"error"]) {
-        setStatus(self.errorLine, state[@"error"], NO);
+        self.settingsError = state[@"error"];
+        [self refreshServer];
+    }
+    if ([state[@"server_state"] isKindOfClass:NSDictionary.class]) {
+        self.serverState = state[@"server_state"];
+        [self refreshServer];
     }
     if (state[@"cleanup_plan"])
         [self confirmCleanup:state];
-    if (state[@"installed"]) {
-        // 1 installed, 0 not, -1 not known: each button stays available
-        // unless the server is known not to need it.
-        int installed = [state[@"installed"] intValue];
-        self.serverInstalled = installed;
-        self.installButton.enabled = installed != 1;
-        self.installButton.toolTip =
-            installed == 1 ? @"Runberth is installed: Update Server… in the menu updates it" : nil;
-        if (self.installRunning)
-            self.installButton.enabled = NO;
-        self.cleanupButton.enabled = installed != 0 && !self.cleanupRunning;
-        self.cleanupButton.toolTip = installed == 0 ? @"Runberth is not installed on this server" : nil;
-    }
     if (state[@"activities"])
         [self showActivities:state[@"activities"]];
     if (state[@"token_stored"]) {
@@ -1988,8 +2129,7 @@ static NSString *shellQuoted(NSString *path) {
 - (void)testConnection:(id)sender {
     // Test what the window shows, not an edit still waiting to be saved.
     [settings save];
-    // Its card shows the steps and the result.
-    activityWindow().awaited = @"test";
+    // A short read: its result shows under the button, not in a window.
     emit(@"settings-test", @"");
 }
 - (void)installSignalHandlers {
