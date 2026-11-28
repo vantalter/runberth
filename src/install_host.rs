@@ -105,6 +105,8 @@ pub fn install_host(config_path: &Path) -> Result<()> {
     host_packages.dedup();
     crate::packages::request(&registry, crate::packages::HOST, &host_packages)?.print("this host");
 
+    crate::runner::install_runtime_dependencies(&registry)?;
+
     println!(
         "Runberth installed for {}. Connect each opted-in repository separately.",
         host.runberth

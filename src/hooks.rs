@@ -39,6 +39,28 @@ fn accessible(path: &Path, mode: libc::c_int) -> bool {
     unsafe { libc::access(c_path.as_ptr(), mode) == 0 }
 }
 
+fn entries(runner_id: &str, hooks: &HookPaths) -> [String; 5] {
+    let state_dir = hooks.state_root.join(runner_id);
+    [
+        format!("ACTIONS_RUNNER_HOOK_JOB_STARTED={}", hooks.started.display()),
+        format!("ACTIONS_RUNNER_HOOK_JOB_COMPLETED={}", hooks.completed.display()),
+        format!("RUNBERTH_RUNNER_ID={runner_id}"),
+        format!("RUNBERTH_STATE_DIR={}", state_dir.display()),
+        format!("RUNBERTH_LOCK_FILE={}", hooks.lock_file.display()),
+    ]
+}
+
+pub fn needs_configuration(runner_dir: &Path, runner_id: &str, hooks: &HookPaths) -> Result<bool> {
+    let text = match fs::read_to_string(runner_dir.join(".env")) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
+        Err(error) => return Err(error).context("reading runner hook configuration"),
+    };
+    Ok(entries(runner_id, hooks)
+        .iter()
+        .any(|entry| !text.lines().any(|line| line == entry)))
+}
+
 pub fn configure(runner_dir: &Path, runner_id: &str, hooks: &HookPaths) -> Result<()> {
     if !valid_runner_id(runner_id) {
         bail!("RUNNER_ID must contain only letters, digits, dots, underscores, or hyphens");
@@ -60,13 +82,7 @@ pub fn configure(runner_dir: &Path, runner_id: &str, hooks: &HookPaths) -> Resul
         );
     }
 
-    let entries = [
-        format!("ACTIONS_RUNNER_HOOK_JOB_STARTED={}", hooks.started.display()),
-        format!("ACTIONS_RUNNER_HOOK_JOB_COMPLETED={}", hooks.completed.display()),
-        format!("RUNBERTH_RUNNER_ID={runner_id}"),
-        format!("RUNBERTH_STATE_DIR={}", state_dir.display()),
-        format!("RUNBERTH_LOCK_FILE={}", hooks.lock_file.display()),
-    ];
+    let entries = entries(runner_id, hooks);
     let env_file = runner_dir.join(".env");
     let existing = match fs::read_to_string(&env_file) {
         Ok(text) => text,
@@ -147,7 +163,9 @@ mod tests {
     fn writes_all_entries_once() {
         let (_temp, runner_dir, hooks) = setup();
         fs::write(runner_dir.join(".env"), "LANG=C.UTF-8").unwrap();
+        assert!(needs_configuration(&runner_dir, "vantalter-repo", &hooks).unwrap());
         configure(&runner_dir, "vantalter-repo", &hooks).unwrap();
+        assert!(!needs_configuration(&runner_dir, "vantalter-repo", &hooks).unwrap());
         configure(&runner_dir, "vantalter-repo", &hooks).unwrap();
         let env = fs::read_to_string(runner_dir.join(".env")).unwrap();
         assert!(env.starts_with("LANG=C.UTF-8\nACTIONS_RUNNER_HOOK_JOB_STARTED="));

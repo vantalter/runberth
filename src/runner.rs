@@ -187,23 +187,29 @@ pub fn runner_asset(release: &Value, arch: Arch) -> Result<(String, String)> {
 }
 
 pub fn install_runtime_dependencies(registry: &Registry) -> Result<()> {
-    let missing = missing_libraries(&packages::installed_names()?);
-    if missing.is_empty() {
-        return Ok(());
+    let installed = packages::installed_names()?;
+    let missing = missing_libraries(&installed);
+    let mut required = packages_for(
+        &LIBRARIES
+            .iter()
+            .filter(|library| library.satisfied_by(&installed))
+            .collect::<Vec<_>>(),
+        &installed,
+    )?;
+    if !missing.is_empty() {
+        system::run("apt-get", &["update"])?;
+        let available = system::output("apt-cache", &["pkgnames"])?
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        required.extend(packages_for(&missing, &available)?);
     }
-    system::run("apt-get", &["update"])?;
-    let available = system::output("apt-cache", &["pkgnames"])?
-        .lines()
-        .map(str::to_owned)
-        .collect();
-    let packages = packages_for(&missing, &available)?;
-    println!("Installing runner dependencies: {}", packages.join(" "));
-    let mut command = vec!["apt-get", "install", "-y", "--no-install-recommends"];
-    command.extend(packages.iter().map(String::as_str));
-    match packages::track(registry, &command)? {
-        0 => Ok(()),
-        code => bail!("Installing runner dependencies failed (exit {code})"),
-    }
+    let mut host = packages::requested_by(registry, packages::HOST)?;
+    host.extend(required);
+    host.sort();
+    host.dedup();
+    packages::request(registry, packages::HOST, &host)?.print("runner runtime");
+    Ok(())
 }
 
 pub fn unit_text(repo: &str, user: &str, runner_dir: &Path) -> String {
@@ -343,9 +349,8 @@ fn register(
     account: &Account,
     host: &HostConfig,
     api: &dyn Api,
-    registry: &Registry,
+    _registry: &Registry,
 ) -> Result<()> {
-    install_runtime_dependencies(registry)?;
     let (url, sha256) = runner_asset(&api.json("GET", RELEASE_URL)?, Arch::host()?)?;
     let runner_dir = PathBuf::from(&entry.runner_dir);
     system::ensure_dir(&runner_dir, 0o700, account.uid, account.gid)?;
@@ -383,6 +388,35 @@ fn registered_runner(runner_dir: &Path, repo: &str) -> Result<bool> {
     Ok(true)
 }
 
+fn repair_service(
+    services: &dyn crate::dock::Services,
+    runner_id: &str,
+    unit: &str,
+    changed: bool,
+    apply: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let restart = changed && services.is_active(unit);
+    if restart {
+        if services.busy(runner_id, unit) {
+            bail!("Runner is busy; retry reconnect after its job finishes");
+        }
+        // The caller holds the host job gate and has paused the dock.
+        if let Err(error) = services.stop(unit) {
+            if !services.is_active(unit) {
+                services.start(unit)?;
+            }
+            return Err(error);
+        }
+    }
+    let result = apply();
+    if restart {
+        if let Err(error) = services.start(unit) {
+            bail!("Could not restart repaired runner: {error}; configuration result: {result:?}");
+        }
+    }
+    result
+}
+
 pub fn install(
     entry: &RunnerEntry,
     account: &Account,
@@ -414,25 +448,40 @@ pub fn install(
         register(entry, account, host, api, registry)?;
     }
 
-    step(5, CONNECT, "Installing the runner's service");
-    let dir = runner_dir.display().to_string();
-    system::run_command(&mut as_user(
-        &entry.user,
-        &[paths::BIN, "configure-hooks", &dir, &entry.runner_id],
-    ))?;
-    if !runner_dir.join("runsvc.sh").exists() {
-        system::run_command(
-            as_user(&entry.user, &["cp", "bin/runsvc.sh", "runsvc.sh"]).current_dir(&runner_dir),
-        )?;
-    }
     let unit = unit_name(&entry.repo);
     let unit_path = Path::new(paths::UNIT_DIR).join(&unit);
-    system::write_atomic(
-        &unit_path,
-        unit_text(&entry.repo, &entry.user, &runner_dir).as_bytes(),
-        0o644,
-    )?;
-    system::run("systemctl", &["daemon-reload"])?;
+    let desired_unit = unit_text(&entry.repo, &entry.user, &runner_dir);
+    let changed =
+        crate::hooks::needs_configuration(&runner_dir, &entry.runner_id, &crate::hooks::HookPaths::host())?
+            || fs::read_to_string(&unit_path).ok().as_deref() != Some(desired_unit.as_str());
+    let dock_running = if changed {
+        crate::dock::pause_dock()?
+    } else {
+        false
+    };
+    let repaired = repair_service(&crate::dock::Systemd, &entry.runner_id, &unit, changed, || {
+        step(5, CONNECT, "Installing the runner's service");
+        let dir = runner_dir.display().to_string();
+        system::run_command(&mut as_user(
+            &entry.user,
+            &[paths::BIN, "configure-hooks", &dir, &entry.runner_id],
+        ))?;
+        if !runner_dir.join("runsvc.sh").exists() {
+            system::run_command(
+                as_user(&entry.user, &["cp", "bin/runsvc.sh", "runsvc.sh"]).current_dir(&runner_dir),
+            )?;
+        }
+        system::write_atomic(
+            &unit_path,
+            unit_text(&entry.repo, &entry.user, &runner_dir).as_bytes(),
+            0o644,
+        )?;
+        system::run("systemctl", &["daemon-reload"])?;
+        Ok(())
+    });
+    let resumed = crate::dock::resume_dock(dock_running);
+    repaired?;
+    resumed?;
     step(6, CONNECT, "Starting the runner");
     if crate::dock::on_demand() {
         // The dock starts it when work arrives; restart the dock to add it.
@@ -455,6 +504,65 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    struct RepairServices {
+        busy: bool,
+        calls: std::cell::RefCell<Vec<&'static str>>,
+    }
+    impl crate::dock::Services for RepairServices {
+        fn is_active(&self, _: &str) -> bool {
+            true
+        }
+        fn busy(&self, _: &str, _: &str) -> bool {
+            self.busy
+        }
+        fn start(&self, _: &str) -> Result<()> {
+            self.calls.borrow_mut().push("start");
+            Ok(())
+        }
+        fn stop(&self, _: &str) -> Result<()> {
+            self.calls.borrow_mut().push("stop");
+            Ok(())
+        }
+        fn stop_if_idle(&self, _: &str, _: &str) -> Result<bool> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn repairs_restart_idle_services_and_refuse_busy_workers() {
+        let services = RepairServices {
+            busy: false,
+            calls: Default::default(),
+        };
+        repair_service(&services, "runner", "unit", true, || {
+            services.calls.borrow_mut().push("apply");
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(*services.calls.borrow(), ["stop", "apply", "start"]);
+        services.calls.borrow_mut().clear();
+        assert!(repair_service(&services, "runner", "unit", true, || bail!("failed")).is_err());
+        assert_eq!(*services.calls.borrow(), ["stop", "start"]);
+        let busy = RepairServices {
+            busy: true,
+            calls: Default::default(),
+        };
+        assert!(repair_service(&busy, "runner", "unit", true, || panic!("must not change hooks")).is_err());
+        assert!(busy.calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn installed_runtime_libraries_are_selected_even_when_nothing_is_missing() {
+        let installed = ["libkrb5-3", "zlib1g", "libssl3", "liblttng-ust1", "libicu72"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        assert!(missing_libraries(&installed).is_empty());
+        let selected = packages_for(&LIBRARIES.iter().collect::<Vec<_>>(), &installed).unwrap();
+        assert_eq!(selected.len(), 5);
+        assert!(selected.contains(&"libicu72".to_owned()));
+    }
 
     const SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 

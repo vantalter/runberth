@@ -182,7 +182,7 @@ impl Waiter for BrokerWaiter {
     }
 }
 
-struct Systemd;
+pub(crate) struct Systemd;
 
 /// Whether a Runner.Worker process, which exists only during a job, runs in
 /// the runner's cgroup.
