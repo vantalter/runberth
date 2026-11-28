@@ -192,7 +192,7 @@ static NSTabViewItem *pane(NSString *title, NSImage *image, NSView *content) {
         [content.leadingAnchor constraintGreaterThanOrEqualToAnchor:view.leadingAnchor constant:30],
         [content.centerXAnchor constraintEqualToAnchor:view.centerXAnchor],
         [content.bottomAnchor constraintEqualToAnchor:view.bottomAnchor constant:-20],
-        [view.widthAnchor constraintEqualToConstant:540],
+        [view.widthAnchor constraintEqualToConstant:[title isEqualToString:@"Server"] ? 780 : 540],
     ]];
     controller.view = view;
     [view layoutSubtreeIfNeeded];
@@ -1212,6 +1212,10 @@ static NSScrollView *readingView(CGFloat height) {
 /* Under the Server form's buttons: a symbol, a line, and Show Activity…
  * while an install or cleanup runs. */
 @property NSTextField *errorLine;
+@property NSTextField *connectionTitle, *connectionSubtitle, *connectionDetails;
+@property NSBox *connectionPanel;
+@property NSButton *testButton, *detailsButton;
+@property NSBox *cleanupDivider;
 @property NSImageView *statusIcon;
 @property NSButton *statusAction;
 /* A settings error, such as a host that is not one, until an edit fixes
@@ -1243,41 +1247,71 @@ static NSScrollView *readingView(CGFloat height) {
     keyHelp.toolTip = @"About SSH keys, host keys, and localhost";
     keyHelp.accessibilityLabel = @"SSH key help";
     self.installButton = pushButton(@"Install Runberth…", self, @selector(installRunberth:));
-    // The server's state, a test's result, work under way, or a settings
-    // error: one line under the buttons, never an empty band.
+    self.testButton = pushButton(@"Test Connection", tray, @selector(testConnection:));
     self.statusIcon = [[NSImageView alloc] init];
     self.statusIcon.symbolConfiguration =
-        [NSImageSymbolConfiguration configurationWithPointSize:NSFont.smallSystemFontSize weight:NSFontWeightMedium];
-    // The line beside it says the same in words.
+        [NSImageSymbolConfiguration configurationWithPointSize:26 weight:NSFontWeightSemibold];
     self.statusIcon.accessibilityElement = NO;
-    self.errorLine = statusLine(300);
+    self.connectionTitle = [NSTextField wrappingLabelWithString:@"Checking the server…"];
+    self.connectionTitle.font = [NSFont systemFontOfSize:16 weight:NSFontWeightSemibold];
+    self.connectionSubtitle = [NSTextField wrappingLabelWithString:@""];
+    self.connectionSubtitle.textColor = NSColor.secondaryLabelColor;
+    self.errorLine = [NSTextField wrappingLabelWithString:@""];
+    self.connectionDetails = [NSTextField wrappingLabelWithString:@""];
+    self.connectionDetails.font = [NSFont monospacedSystemFontOfSize:11 weight:NSFontWeightRegular];
+    self.connectionDetails.selectable = YES;
+    self.connectionDetails.hidden = YES;
+    self.detailsButton = [NSButton checkboxWithTitle:@"Show Details" target:self action:@selector(toggleConnectionDetails:)];
+    self.detailsButton.buttonType = NSButtonTypeOnOff;
+    self.detailsButton.image = symbol(@"chevron.right", nil);
+    self.detailsButton.imagePosition = NSImageLeading;
+    self.detailsButton.bordered = NO;
     self.statusAction = [NSButton buttonWithTitle:@"Show Activity…" target:self action:@selector(openActivity:)];
     self.statusAction.bordered = NO;
-    self.statusAction.font = [NSFont systemFontOfSize:NSFont.smallSystemFontSize];
     self.statusAction.contentTintColor = NSColor.linkColor;
     self.statusAction.hidden = YES;
-    NSStackView *statusRow = row(@[ self.statusIcon, self.errorLine, self.statusAction ]);
-    statusRow.spacing = 5;
+    NSStackView *words = column(@[self.connectionTitle, self.connectionSubtitle, self.errorLine,
+                                   self.detailsButton, self.connectionDetails, self.statusAction]);
+    for (NSTextField *label in @[self.connectionTitle, self.connectionSubtitle, self.errorLine, self.connectionDetails]) {
+        label.preferredMaxLayoutWidth = 320;
+        [label.widthAnchor constraintEqualToConstant:320].active = YES;
+    }
+    NSStackView *actions = row(@[self.testButton, self.installButton]);
+    [actions setContentHuggingPriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
+    NSView *actionSpacer = [[NSView alloc] init];
+    [actionSpacer setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
+    NSStackView *statusRow = row(@[self.statusIcon, words, actionSpacer, actions]);
+    statusRow.alignment = NSLayoutAttributeTop;
+    statusRow.spacing = 12;
+    self.connectionPanel = [[NSBox alloc] init];
+    self.connectionPanel.boxType = NSBoxCustom;
+    self.connectionPanel.titlePosition = NSNoTitle;
+    self.connectionPanel.borderWidth = 1;
+    self.connectionPanel.cornerRadius = 10;
+    self.connectionPanel.contentViewMargins = NSZeroSize;
+    statusRow.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.connectionPanel.contentView addSubview:statusRow];
+    [NSLayoutConstraint activateConstraints:@[
+        [statusRow.topAnchor constraintEqualToAnchor:self.connectionPanel.contentView.topAnchor constant:16],
+        [statusRow.bottomAnchor constraintEqualToAnchor:self.connectionPanel.contentView.bottomAnchor constant:-16],
+        [statusRow.leadingAnchor constraintEqualToAnchor:self.connectionPanel.contentView.leadingAnchor constant:16],
+        [statusRow.trailingAnchor constraintEqualToAnchor:self.connectionPanel.contentView.trailingAnchor constant:-16],
+        [self.statusIcon.widthAnchor constraintEqualToConstant:28],
+        [self.statusIcon.heightAnchor constraintEqualToConstant:28],
+    ]];
     NSGridView *grid = form(@[
         @[ @"Host:", self.host ],
         @[ @"User:", self.user ],
         @[ @"Port:", self.port ],
         @[ @"SSH key:", column(@[ row(@[ self.key, pushButton(@"Choose…", self, @selector(chooseKey:)) ]),
                                   row(@[ keyNote, keyHelp ]) ]) ],
-        NSNull.null,
-        @[ @"", row(@[ pushButton(@"Test Connection", tray, @selector(testConnection:)), self.installButton ]) ],
-        @[ @"", statusRow ],
     ]);
-    NSBox *line = [[NSBox alloc] init];
-    line.boxType = NSBoxSeparator;
     NSView *cleanup = [self cleanupSection];
-    NSStackView *stack = column(@[ grid, line, cleanup ]);
-    stack.spacing = 18;
-    // The line and the cleanup section span the form, so the red button's
-    // right edge lines up with the Choose… button's.
+    NSStackView *stack = column(@[ grid, self.connectionPanel, cleanup ]);
+    stack.spacing = 16;
     [NSLayoutConstraint activateConstraints:@[
-        [line.widthAnchor constraintEqualToAnchor:grid.widthAnchor],
-        [cleanup.widthAnchor constraintEqualToAnchor:grid.widthAnchor],
+        [self.connectionPanel.widthAnchor constraintEqualToAnchor:cleanup.widthAnchor],
+        [self.connectionPanel.widthAnchor constraintEqualToConstant:720],
     ]];
     return stack;
 }
@@ -1313,7 +1347,12 @@ static NSScrollView *readingView(CGFloat height) {
     self.cleanupReason.textColor = NSColor.secondaryLabelColor;
     self.cleanupReason.preferredMaxLayoutWidth = 300;
     self.cleanupReason.hidden = YES;
+    self.cleanupDivider = [[NSBox alloc] init];
+    self.cleanupDivider.boxType = NSBoxSeparator;
+    self.cleanupDivider.hidden = YES;
+    [lines addObject:self.cleanupDivider];
     [lines addObject:self.cleanupReason];
+    [self.cleanupDivider.widthAnchor constraintEqualToAnchor:self.cleanupReason.widthAnchor].active = YES;
     NSStackView *text = column(lines);
     text.spacing = 5;
     [text setCustomSpacing:8 afterView:heading];
@@ -1323,8 +1362,8 @@ static NSScrollView *readingView(CGFloat height) {
 
     // The same words as the sheet's button: the ellipsis says this one asks
     // first.
-    CleanupButton *button = [CleanupButton buttonWithTitle:@"Remove Runberth…" target:self action:@selector(cleanup:)];
-    button.label = @"Remove Runberth…";
+    CleanupButton *button = [CleanupButton buttonWithTitle:@"Clean Up…" target:self action:@selector(cleanup:)];
+    button.label = @"Clean Up…";
     button.bezelStyle = NSBezelStyleRounded;
     self.cleanupButton = button;
     [self.cleanupButton setContentHuggingPriority:NSLayoutPriorityRequired
@@ -1636,13 +1675,62 @@ static NSString *const CommandLinePath = @"/usr/local/bin/runberth";
     return [state isEqualToString:@"installed"] || [state isEqualToString:@"unavailable"];
 }
 - (void)showServerLine:(NSString *)text symbol:(NSString *)symbol color:(NSColor *)color activity:(BOOL)activity {
-    setStatus(self.errorLine, text, YES);
-    self.errorLine.textColor = color == NSColor.secondaryLabelColor || !color ? NSColor.secondaryLabelColor
-                                                                            : color;
+    BOOL failed = [symbol isEqualToString:@"xmark.circle.fill"];
+    BOOL installed = [symbol isEqualToString:@"checkmark.circle.fill"];
+    BOOL absent = [symbol isEqualToString:@"info.circle.fill"];
+    NSString *host = self.host.stringValue ?: @"";
+    NSString *user = self.user.stringValue ?: @"";
+    NSString *address = [NSString stringWithFormat:@"%@@%@", user, host];
+    NSString *port = self.port.stringValue;
+    if (port.length && ![port isEqualToString:@"22"])
+        address = [address stringByAppendingFormat:@":%@", port];
+    self.connectionTitle.stringValue = failed ? @"Couldn’t connect to the server"
+        : installed ? @"Installed on the server" : absent ? @"Connected to the server" : text;
+    self.connectionSubtitle.stringValue = absent
+        ? [@"Runberth is not installed yet · " stringByAppendingString:address]
+        : installed && [self.serverState[@"version"] length]
+            ? [NSString stringWithFormat:@"Runberth %@ · %@", self.serverState[@"version"], address] : address;
+    self.errorLine.stringValue = failed ? text : @"";
+    self.errorLine.textColor = errorColor();
+    self.errorLine.hidden = !failed;
+    NSString *details = self.serverState[@"detail"] ?: text;
+    if (failed) {
+        for (NSString *reason in @[@"Host key verification failed.", @"Permission denied", @"Connection refused",
+                                   @"Connection timed out", @"Could not resolve hostname"]) {
+            if ([text localizedCaseInsensitiveContainsString:reason]) {
+                self.errorLine.stringValue = reason;
+                break;
+            }
+        }
+    }
+    if (![self.connectionDetails.stringValue isEqualToString:details]) {
+        self.detailsButton.state = NSControlStateValueOff;
+    }
+    self.connectionDetails.stringValue = details;
+    self.detailsButton.hidden = !failed;
+    self.connectionDetails.hidden = !failed || self.detailsButton.state != NSControlStateValueOn;
+    self.detailsButton.image = [NSImage imageWithSystemSymbolName:self.connectionDetails.hidden ? @"chevron.right" : @"chevron.down"
+                                       accessibilityDescription:nil];
     self.statusIcon.image = symbol ? [NSImage imageWithSystemSymbolName:symbol accessibilityDescription:nil] : nil;
-    self.statusIcon.contentTintColor = color;
-    self.statusIcon.hidden = symbol == nil;
+    NSColor *tint = color ?: NSColor.secondaryLabelColor;
+    self.statusIcon.contentTintColor = tint;
+    self.connectionPanel.fillColor = [tint colorWithAlphaComponent:0.07];
+    self.connectionPanel.borderColor = [tint colorWithAlphaComponent:0.3];
     self.statusAction.hidden = !activity;
+    self.testButton.title = failed ? @"Test Again" : @"Test Connection";
+}
+- (void)toggleConnectionDetails:(NSButton *)sender {
+    self.connectionDetails.hidden = sender.state != NSControlStateValueOn;
+    sender.image = symbol(self.connectionDetails.hidden ? @"chevron.right" : @"chevron.down", nil);
+    [self resizeServerPane];
+}
+- (void)resizeServerPane {
+    NSTabViewController *tabs = (NSTabViewController *)self.window.contentViewController;
+    if (![tabs isKindOfClass:NSTabViewController.class] || tabs.selectedTabViewItemIndex != 0)
+        return;
+    NSViewController *pane = tabs.tabViewItems.firstObject.viewController;
+    [pane.view layoutSubtreeIfNeeded];
+    pane.preferredContentSize = pane.view.fittingSize;
 }
 /* The Server tab from what is known: the line under the buttons, which of
  * Install Runberth… and Update Server… the button is, and whether cleanup
@@ -1713,7 +1801,7 @@ static NSString *const CommandLinePath = @"/usr/local/bin/runberth";
     else if (self.installRunning)
         reason = @"Available once the install or update ends.";
     else if ([state isEqualToString:@"absent"])
-        reason = @"Runberth is not installed on this server.";
+        reason = @"Runberth is not installed on this server yet.";
     else if ([state isEqualToString:@"unreachable"])
         reason = @"Available once the server answers.";
     else if (![self serverHasRunberth])
@@ -1721,6 +1809,13 @@ static NSString *const CommandLinePath = @"/usr/local/bin/runberth";
     self.cleanupButton.enabled = reason == nil;
     self.cleanupReason.stringValue = reason ?: @"";
     self.cleanupReason.hidden = reason == nil;
+    self.cleanupDivider.hidden = reason == nil;
+    BOOL busy = running != nil || changeRunning();
+    self.testButton.enabled = !busy && self.host.stringValue.length > 0;
+    self.installButton.enabled = self.installButton.enabled && !busy;
+    self.installButton.hidden = !self.detailsButton.hidden || (!has && ![state isEqualToString:@"absent"]);
+    self.installButton.bezelColor = [state isEqualToString:@"absent"] ? NSColor.controlAccentColor : nil;
+    [self resizeServerPane];
 }
 - (void)openActivity:(id)sender {
     [activityWindow() showActivity:nil];
