@@ -333,16 +333,17 @@ impl Handle {
         self.0
     }
 
-    pub fn set_target(&self, server: &crate::config::Server) {
+    pub fn set_target(&self, server: &crate::config::Server) -> Result<(), String> {
         if let Ok(mut activities) = ACTIVITIES.lock() {
             if let Some(activity) = activities.find_mut(self.0) {
                 activity.target = server.label();
                 if changes(&activity.key) {
-                    note_change(activity, Some(&server.identity()));
+                    note_change(activity, Some(&server.identity()))?;
                 }
             }
         }
         changed();
+        Ok(())
     }
 
     pub fn step(&self, step: &str) {
@@ -359,6 +360,15 @@ impl Handle {
         if let Ok(mut activities) = ACTIVITIES.lock() {
             forget_change(&activities, self.0);
             activities.finish(self.0, ok, result, now());
+        }
+        changed();
+    }
+
+    /// End an operation whose remote outcome is not established. The journal
+    /// remains as a fallback if the separate retry guard could not be saved.
+    pub fn finish_unverified(self, result: &str) {
+        if let Ok(mut activities) = ACTIVITIES.lock() {
+            activities.finish(self.0, false, result, now());
         }
         changed();
     }
@@ -482,12 +492,13 @@ pub fn clear_uncertain(kind: &str, identity: &str) {
             *value = None;
         }
         let _ = std::fs::remove_file(uncertain_path());
+        let _ = std::fs::remove_file(unfinished_path());
         changed();
     }
 }
 
 /// Notes the change that starts, readable only by you.
-fn note_change(activity: &Activity, identity: Option<&str>) {
+fn note_change(activity: &Activity, identity: Option<&str>) -> Result<(), String> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     let note = Unfinished {
@@ -504,16 +515,32 @@ fn note_change(activity: &Activity, identity: Option<&str>) {
         started: activity.started,
     };
     let path = unfinished_path();
-    let _ = std::fs::create_dir_all(path.parent().expect("a settings folder"));
-    if let Ok(mut file) = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&path)
-    {
-        let _ = file.write_all(serde_json::to_string(&note).unwrap_or_default().as_bytes());
+    let dir = path.parent().expect("a settings folder");
+    std::fs::create_dir_all(dir).map_err(|error| format!("Cannot save operation journal: {error}"))?;
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|error| format!("Cannot save operation journal: {error}"))?
+        .as_nanos();
+    let temporary = path.with_extension(format!("tmp.{}.{nonce}", std::process::id()));
+    let result = (|| -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temporary)?;
+        file.write_all(
+            serde_json::to_string(&note)
+                .expect("journal serializes")
+                .as_bytes(),
+        )?;
+        file.sync_all()?;
+        std::fs::rename(&temporary, &path)?;
+        std::fs::File::open(dir)?.sync_all()
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temporary);
     }
+    result.map_err(|error| format!("Cannot save operation journal: {error}"))
 }
 
 /// Forgets the change once it ends, however it ends.
@@ -527,13 +554,21 @@ fn forget_change(activities: &Activities, id: u64) {
     }
 }
 
-/// A change the app did not see end, from its last run, read once: the file
-/// goes, and nothing runs again on its own.
-pub fn take_unfinished() -> Option<Unfinished> {
-    let path = unfinished_path();
-    let text = std::fs::read_to_string(&path).ok()?;
-    let _ = std::fs::remove_file(&path);
-    serde_json::from_str(&text).ok()
+/// A change the app did not see end, from its last run. Keep the journal until
+/// recovery clears its guard, so another crash cannot lose both records.
+pub fn take_unfinished() -> Result<Option<Unfinished>, String> {
+    take_unfinished_at(&unfinished_path())
+}
+
+fn take_unfinished_at(path: &std::path::Path) -> Result<Option<Unfinished>, String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("Cannot read operation journal: {error}")),
+    };
+    let unfinished =
+        serde_json::from_str(&text).map_err(|error| format!("Operation journal is invalid: {error}"))?;
+    Ok(Some(unfinished))
 }
 
 /// Starts an activity, or None when the same work already runs.
@@ -558,7 +593,12 @@ pub fn begin_for(key: &str, title: &str, repo: Option<&str>, verb: &str) -> Opti
                 .and_then(|config| config.server().map(crate::config::Server::label))
                 .unwrap_or_default();
             if changes(key) {
-                note_change(activity, None);
+                if let Err(error) = note_change(activity, None) {
+                    activities.finish(id, false, &error, now());
+                    drop(activities);
+                    changed();
+                    return None;
+                }
             }
         }
         id
@@ -600,6 +640,28 @@ pub fn any_running() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn operation_journal_remains_until_recovery() {
+        let dir = std::env::temp_dir().join(format!("runberth-journal-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("unfinished-change.json");
+        std::fs::write(&path, "{incomplete").unwrap();
+        assert!(take_unfinished_at(&path).unwrap_err().contains("invalid"));
+        assert!(path.exists());
+        let valid = Unfinished {
+            key: "repo:o/r".into(),
+            title: "Connecting r".into(),
+            verb: "Connecting".into(),
+            target: "ubuntu@host".into(),
+            target_identity: "host-id".into(),
+            started: 1,
+        };
+        std::fs::write(&path, serde_json::to_string(&valid).unwrap()).unwrap();
+        assert_eq!(take_unfinished_at(&path).unwrap(), Some(valid));
+        assert!(path.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn running_and_finished_lines_read_the_same_everywhere() {

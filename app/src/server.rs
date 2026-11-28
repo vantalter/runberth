@@ -34,6 +34,9 @@ pub struct Holder {
 pub struct Runner {
     pub repo: String,
     pub service: String,
+    /// The server found a registered runner, installed unit, and job hooks.
+    #[serde(default)]
+    pub ready: bool,
     #[serde(default)]
     pub waiting: bool,
     /// GitHub's blob SHA of the repository's .github/runberth.json when it

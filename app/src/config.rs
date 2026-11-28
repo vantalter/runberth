@@ -179,6 +179,12 @@ fn acknowledge_interrupted_at(path: &Path) -> Result<String, String> {
     let record =
         fs::read_to_string(path).map_err(|error| format!("Cannot read interrupted change: {error}"))?;
     let label = record.splitn(3, '\n').nth(2).unwrap_or("the server").to_owned();
+    let journal = path.with_file_name("unfinished-change.json");
+    if let Err(error) = fs::remove_file(&journal) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            return Err(format!("Cannot clear operation journal: {error}"));
+        }
+    }
     fs::remove_file(path).map_err(|error| format!("Cannot acknowledge interrupted change: {error}"))?;
     Ok(label)
 }
@@ -230,9 +236,12 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("runberth-ack-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("unverified-change");
+        let journal = dir.join("unfinished-change.json");
         fs::write(&path, "repo:connect:o/r\nidentity\nubuntu@host").unwrap();
+        fs::write(&journal, "unfinished").unwrap();
         assert_eq!(acknowledge_interrupted_at(&path).unwrap(), "ubuntu@host");
         assert!(!path.exists());
+        assert!(!journal.exists());
         fs::remove_dir_all(dir).unwrap();
     }
 

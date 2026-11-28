@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 
 use crate::bail;
 use crate::error::{Context, Result};
-use crate::gate::{alive, try_lock};
+use crate::gate::try_lock;
 use crate::github::{API, Api};
 use crate::names::{runner_name, unit_name, valid_package, valid_repo};
 use crate::packages;
@@ -409,16 +409,6 @@ fn remove_account(entry: &RunnerEntry) -> Result<()> {
     system::remove_tree(Path::new(&entry.home))
 }
 
-/// The PID of a lock helper holding the host lock for this runner's job.
-fn active_job(runner_id: &str) -> Option<i32> {
-    let lease = Path::new(paths::STATE_ROOT)
-        .join(runner_id)
-        .join(format!("{runner_id}.json"));
-    let lease: Value = serde_json::from_str(&fs::read_to_string(lease).ok()?).ok()?;
-    let pid = i32::try_from(lease["pid"].as_i64()?).ok()?;
-    alive(pid).then_some(pid)
-}
-
 /// Remove one connected repository's runner: its GitHub registration,
 /// service, account, home, and state. Runberth itself, other runners, swap,
 /// and packages stay. The registry record goes last, so an interrupted run
@@ -436,51 +426,70 @@ pub fn disconnect(repo: &str, api: Option<&dyn Api>, github_removed: bool) -> Re
         bail!("Provide a GitHub token on stdin or --github-removed");
     }
     let entry = &runner.entry;
-    if let Some(pid) = active_job(&entry.runner_id) {
-        bail!(
-            "A job is running on {repo}'s runner (lock helper {pid}); wait for it to finish, then run disconnect again"
-        );
+    let lock = lock_idle_job(Path::new(paths::LOCK_FILE), runner.unit.is_some())?;
+    if runner.unit.as_deref().is_some_and(crate::dock::worker_running) {
+        bail!("A job worker is starting on {repo}; wait for it to finish, then run disconnect again");
     }
     // The dock may hold a broker session for this runner; close it first.
     let dock_was_running = crate::dock::pause_dock()?;
-    println!(
-        "Disconnecting {repo}: service {}, user {}, home {}",
-        runner.unit.as_deref().unwrap_or("none"),
-        entry.user,
-        entry.home
-    );
-    use crate::progress::{DISCONNECT, step};
-    step(1, DISCONNECT, "Stopping the runner");
-    if let Some(unit) = &runner.unit {
-        system::run("systemctl", &["stop", unit])?;
+    let result = (|| {
+        if runner.unit.as_deref().is_some_and(crate::dock::worker_running) {
+            bail!("A job worker is starting on {repo}; wait for it to finish, then run disconnect again");
+        }
+        println!(
+            "Disconnecting {repo}: service {}, user {}, home {}",
+            runner.unit.as_deref().unwrap_or("none"),
+            entry.user,
+            entry.home
+        );
+        use crate::progress::{DISCONNECT, step};
+        // Withdraw the registration while the unit still exists. If GitHub
+        // rejects the request, its runner remains available when the dock
+        // resumes, and no service has been stopped yet.
+        step(1, DISCONNECT, "Removing its GitHub registration");
+        if let (false, Some(api)) = (github_removed, api) {
+            unregister(api, runner)?;
+        }
+        if runner.unit.as_deref().is_some_and(crate::dock::worker_running) {
+            bail!(
+                "A job worker appeared while disconnecting {repo}; leave its service running and retry later"
+            );
+        }
+        step(2, DISCONNECT, "Stopping the runner");
+        if let Some(unit) = &runner.unit {
+            system::run("systemctl", &["stop", unit])?;
+        }
+        step(3, DISCONNECT, "Removing its service and account");
+        if let Some(unit) = &runner.unit {
+            remove_service(unit)?;
+            system::run("systemctl", &["daemon-reload"])?;
+        }
+        remove_account(entry)?;
+        system::remove_tree(&Path::new(paths::STATE_ROOT).join(&entry.runner_id))?;
+        let record = inventory
+            .root
+            .join("runners")
+            .join(format!("{}.json", entry.runner_id));
+        system::remove_file_if_present(&record)?;
+        crate::registry::Registry::host().set_manifest(repo, None)?;
+        Ok(())
+    })();
+    drop(lock);
+    let resumed = crate::dock::resume_dock(dock_was_running);
+    match (result, resumed) {
+        (Err(error), Err(resume)) => bail!("{error}; also could not restart the on-demand dock: {resume}"),
+        (Err(error), _) => return Err(error),
+        (Ok(()), Err(resume)) => return Err(resume),
+        (Ok(()), Ok(())) => {}
     }
-    step(2, DISCONNECT, "Removing its GitHub registration");
-    if let (false, Some(api)) = (github_removed, api) {
-        unregister(api, runner)?;
-    }
-    step(3, DISCONNECT, "Removing its service and account");
-    if let Some(unit) = &runner.unit {
-        remove_service(unit)?;
-        system::run("systemctl", &["daemon-reload"])?;
-    }
-    remove_account(entry)?;
-    system::remove_tree(&Path::new(paths::STATE_ROOT).join(&entry.runner_id))?;
-    let record = inventory
-        .root
-        .join("runners")
-        .join(format!("{}.json", entry.runner_id));
-    system::remove_file_if_present(&record)?;
-    crate::dock::resume_dock(dock_was_running)?;
-    // Its packages go once no other repository or the host needs them. The
-    // runner is already gone, so a failure here only leaves packages behind
-    // for cleanup.
-    step(4, DISCONNECT, "Removing packages nothing needs");
+    // The dock can serve other repositories while apt removes this one's
+    // packages. A failed purge leaves the tracked packages for cleanup.
+    crate::progress::step(4, crate::progress::DISCONNECT, "Removing packages nothing needs");
     let registry = crate::registry::Registry::host();
     match crate::packages::request(&registry, repo, &[]) {
         Ok(report) => report.print(repo),
         Err(error) => eprintln!("Left {repo}'s packages installed: {error}"),
     }
-    registry.set_manifest(repo, None)?;
     println!("Disconnected {repo}. Remove .github/runberth.json there if it should not reconnect.");
     Ok(())
 }
@@ -529,6 +538,15 @@ pub fn execute(inventory: &Inventory, api: Option<&dyn Api>, github_removed: boo
         Path::new(paths::LOCK_FILE),
         inventory.runners.iter().any(|runner| runner.unit.is_some()),
     )?;
+    for unit in inventory
+        .runners
+        .iter()
+        .filter_map(|runner| runner.unit.as_deref())
+    {
+        if crate::dock::worker_running(unit) {
+            bail!("A job worker is starting in {unit}; wait for it to finish before cleanup");
+        }
+    }
 
     // The dock holds broker sessions and starts runners: stop and remove it
     // before anything else.

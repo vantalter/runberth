@@ -59,13 +59,13 @@ pub fn add_swap(size: Option<&str>) -> Result<()> {
     }
     registry.register_swap(size)?;
 
-    if !swap.is_file() {
+    let active = system::output("swapon", &["--show=NAME", "--noheadings"])?;
+    if !active.lines().any(|line| line.trim() == paths::SWAP_FILE) {
+        // A previous fallocate or mkswap may have failed after creating the
+        // file. Recreate its size and signature before activating it.
         system::run("fallocate", &["-l", &format!("{size}G"), paths::SWAP_FILE])?;
         fs::set_permissions(swap, fs::Permissions::from_mode(0o600)).context(swap.display())?;
         system::run("mkswap", &[paths::SWAP_FILE])?;
-    }
-    let active = system::output("swapon", &["--show=NAME", "--noheadings"])?;
-    if !active.lines().any(|line| line.trim() == paths::SWAP_FILE) {
         system::run("swapon", &[paths::SWAP_FILE])?;
     }
     let fstab = fs::read_to_string("/etc/fstab").context("/etc/fstab")?;

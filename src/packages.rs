@@ -193,8 +193,8 @@ pub fn request(registry: &Registry, requester: &str, wanted: &[String]) -> Resul
         }
         report.installed = plan.install.clone();
     }
-    // Recorded before any purge, so a failed purge never forgets a request.
-    registry.set_requests(&plan.requests)?;
+    // Keep the old requests until purging succeeds. If apt fails or this
+    // process stops, the next attempt must still find packages to release.
     if !plan.release.is_empty() {
         let mut simulate = vec!["-s", "purge", "--autoremove", "--"];
         simulate.extend(plan.release.iter().map(String::as_str));
@@ -217,6 +217,7 @@ pub fn request(registry: &Registry, requester: &str, wanted: &[String]) -> Resul
             report.kept = plan.release;
         }
     }
+    registry.set_requests(&plan.requests)?;
     Ok(report)
 }
 

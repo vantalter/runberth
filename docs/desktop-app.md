@@ -122,7 +122,7 @@ When the server answers but has no Runberth, as a new server or one just cleaned
 
 If cleanup stops without a confirmed result, review a fresh cleanup plan before another server change. A connection test alone cannot confirm that GitHub registrations were removed.
 
-If the app quits during a repository connect, disconnect, or sync, **Test Connection** checks that repository on the server and GitHub. It clears the retry guard only when both sides agree, or when the server has applied GitHub's current manifest after a sync. If the states differ or cannot be read, inspect both manually; then `runberth config --acknowledge-interrupted` clears the local guard. Automatic manifest sync waits for a fresh server response and retries a failed attempt after the normal five-minute check interval.
+If the app quits or a remote command fails after it may have changed a repository, **Test Connection** checks the server and GitHub. It clears the retry guard only when the runner is fully configured on both sides, both sides agree it is absent after a disconnect, or the server has applied GitHub's current manifest after a sync. If the states differ or cannot be read, inspect both manually; then `runberth config --acknowledge-interrupted` clears the local guard. Automatic manifest sync waits for a fresh server response and retries failures that occurred before the server began changing packages after the normal five-minute check interval.
 
 The app sends the reviewed plan's fingerprint back to the server when cleanup executes. If managed resources changed, the server stops before removing anything and asks for a new review. Older servers without this check must be updated before the app can remove Runberth.
 

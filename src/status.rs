@@ -3,6 +3,7 @@
 
 use std::fs;
 use std::io::{self, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::thread::sleep;
 use std::time::{Duration, SystemTime};
@@ -125,6 +126,41 @@ struct Runner {
     repo: String,
     runner_id: String,
     service: String,
+    ready: bool,
+}
+
+fn runner_ready(record: &cleanup::RunnerRecord) -> bool {
+    let dir = Path::new(&record.entry.runner_dir);
+    let Ok(Some(config)) = crate::registry::read_record::<Value>(&dir.join(".runner")) else {
+        return false;
+    };
+    let expected_url = format!("https://github.com/{}", record.entry.repo);
+    if config["agentId"].as_u64() != record.agent_id
+        || !config["gitHubUrl"]
+            .as_str()
+            .is_some_and(|url| url.trim_end_matches('/').eq_ignore_ascii_case(&expected_url))
+    {
+        return false;
+    }
+    let Ok(env) = fs::read_to_string(dir.join(".env")) else {
+        return false;
+    };
+    let entries = [
+        format!("ACTIONS_RUNNER_HOOK_JOB_STARTED={}", paths::HOOK_STARTED),
+        format!("ACTIONS_RUNNER_HOOK_JOB_COMPLETED={}", paths::HOOK_COMPLETED),
+        format!("RUNBERTH_RUNNER_ID={}", record.entry.runner_id),
+        format!(
+            "RUNBERTH_STATE_DIR={}/{}",
+            paths::STATE_ROOT,
+            record.entry.runner_id
+        ),
+        format!("RUNBERTH_LOCK_FILE={}", paths::LOCK_FILE),
+    ];
+    record.unit.is_some()
+        && record.agent_id.is_some()
+        && fs::metadata(dir.join("runsvc.sh"))
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        && entries.iter().all(|entry| env.lines().any(|line| line == entry))
 }
 
 /// Everything `status` reports, read once and rendered as text or JSON.
@@ -162,6 +198,7 @@ impl Snapshot {
                         repo: runner.entry.repo.clone(),
                         runner_id: runner.entry.runner_id.clone(),
                         service: service_state(&unit_name(&runner.entry.repo)),
+                        ready: runner_ready(runner),
                     })
                     .collect()
             });
@@ -200,7 +237,11 @@ impl Snapshot {
             Some(runners) => {
                 lines.push("Runners:".into());
                 for runner in runners {
-                    let state = if self.on_demand && runner.service != "active" {
+                    let state = if self.on_demand
+                        && self.dock.as_deref() == Some("active")
+                        && runner.ready
+                        && runner.service != "active"
+                    {
                         "waiting (on demand)"
                     } else {
                         &runner.service
@@ -246,7 +287,8 @@ impl Snapshot {
             "runners": self.runners.as_ref().map(|runners| runners.iter().map(|runner| serde_json::json!({
                 "repo": runner.repo,
                 "service": runner.service,
-                "waiting": self.on_demand && runner.service != "active",
+                "ready": runner.ready,
+                "waiting": self.on_demand && self.dock.as_deref() == Some("active") && runner.ready && runner.service != "active",
                 "manifest_sha": self.manifests.as_ref().and_then(|manifests| manifests.get(&runner.repo)),
             })).collect::<Vec<_>>()),
             // For `runberth init`, which writes a repository's opt-in file.
@@ -296,9 +338,41 @@ pub fn status(watch: Option<u64>) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt;
-
     use super::*;
+
+    #[test]
+    fn incomplete_runner_is_not_reported_ready() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("actions-runner");
+        fs::create_dir(&dir).unwrap();
+        let record = cleanup::RunnerRecord {
+            entry: crate::registry::RunnerEntry {
+                repo: "owner/repo".into(),
+                runner_id: "owner-repo".into(),
+                user: "runberth-test".into(),
+                home: temp.path().display().to_string(),
+                runner_dir: dir.display().to_string(),
+            },
+            unit: Some("actions.runner.owner-repo.runberth-repo.service".into()),
+            agent_id: Some(1),
+        };
+        assert!(!runner_ready(&record));
+        fs::write(dir.join("runsvc.sh"), "").unwrap();
+        fs::write(
+            dir.join(".runner"),
+            r#"{"agentId":1,"gitHubUrl":"https://github.com/owner/repo"}"#,
+        )
+        .unwrap();
+        fs::set_permissions(dir.join("runsvc.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(
+            dir.join(".env"),
+            format!(
+                "ACTIONS_RUNNER_HOOK_JOB_STARTED={}\nACTIONS_RUNNER_HOOK_JOB_COMPLETED={}\nRUNBERTH_RUNNER_ID=owner-repo\nRUNBERTH_STATE_DIR={}/owner-repo\nRUNBERTH_LOCK_FILE={}\n",
+                paths::HOOK_STARTED, paths::HOOK_COMPLETED, paths::STATE_ROOT, paths::LOCK_FILE
+            ),
+        ).unwrap();
+        assert!(runner_ready(&record));
+    }
 
     #[test]
     fn memory_and_swap() {
@@ -378,11 +452,13 @@ mod tests {
                     repo: "vantalter/portfolio".into(),
                     runner_id: "vantalter-portfolio".into(),
                     service: "active".into(),
+                    ready: true,
                 },
                 Runner {
                     repo: "vantalter/site".into(),
                     runner_id: "vantalter-site".into(),
                     service: "inactive".into(),
+                    ready: true,
                 },
             ]),
             host: Some(

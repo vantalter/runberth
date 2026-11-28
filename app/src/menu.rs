@@ -571,6 +571,7 @@ mod tests {
                 runner: Some(Runner {
                     repo: "o/r".into(),
                     service: "inactive".into(),
+                    ready: true,
                     waiting: true,
                     manifest_sha: None,
                 }),

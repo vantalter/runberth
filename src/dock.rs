@@ -176,8 +176,13 @@ struct Systemd;
 
 /// Whether a Runner.Worker process, which exists only during a job, runs in
 /// the runner's cgroup.
-fn worker_running(unit: &str) -> bool {
+pub(crate) fn worker_running(unit: &str) -> bool {
     let cgroup = Path::new("/sys/fs/cgroup/system.slice").join(unit);
+    if !cgroup.is_dir() {
+        // A running unit whose cgroup cannot be inspected is not safe to
+        // stop as idle or to remove during disconnect/cleanup.
+        return Systemd.is_active(unit);
+    }
     let mut pids = BTreeSet::new();
     gate::cgroup_pids(&cgroup, &mut pids);
     pids.iter().any(|pid| {
@@ -243,7 +248,16 @@ WantedBy=multi-user.target
 pub fn pause_dock() -> Result<bool> {
     let running = Systemd.is_active(DOCK_UNIT);
     if running {
-        Systemd.stop(DOCK_UNIT)?;
+        if let Err(error) = Systemd.stop(DOCK_UNIT) {
+            // systemctl may report an error after the unit has stopped. Do
+            // not leave the other repositories without their broker poller.
+            if !Systemd.is_active(DOCK_UNIT) {
+                if let Err(resume) = Systemd.start(DOCK_UNIT) {
+                    bail!("{error}; also could not restart the on-demand dock: {resume}");
+                }
+            }
+            return Err(error);
+        }
     }
     Ok(running)
 }

@@ -294,8 +294,10 @@ pub unsafe extern "C" fn runberth_app_event(kind: *const c_char, value: *const c
                     (Ok((config, plan)), Some((was, resources)))
                         if cleanup_matches(&config, &plan, &was, &resources) =>
                     {
-                        activity.set_target(config.server().expect("validated server"));
-                        cleanup_server(activity, &config, &plan);
+                        match activity.set_target(config.server().expect("validated server")) {
+                            Ok(()) => cleanup_server(activity, &config, &plan),
+                            Err(error) => activity.finish(false, &error),
+                        }
                     }
                     (Ok((config, plan)), _) => {
                         activity.dismiss();
@@ -433,7 +435,9 @@ fn start_operation(command: &'static str, repo: String) {
         return;
     };
     if let Some(server) = config.server() {
-        activity.set_target(server);
+        if let Err(error) = activity.set_target(server) {
+            return activity.finish(false, &error);
+        }
     }
     // You started it, and it takes a minute or more: say so.
     let body = if command == "connect" {
@@ -444,6 +448,7 @@ fn start_operation(command: &'static str, repo: String) {
     announce(News::Started, &title, body, &format!("https://github.com/{repo}"));
     in_background(move || {
         let result = run_operation(&config, command, &repo, &activity);
+        let uncertain = result.as_ref().err().is_some_and(|(_, _, uncertain)| *uncertain);
         let (ok, result_line, body) = match (&result, command) {
             (Ok(()), "connect") => (
                 true,
@@ -455,12 +460,12 @@ fn start_operation(command: &'static str, repo: String) {
                 format!("Disconnected {name}"),
                 "Its runner is removed from the server and GitHub".to_owned(),
             ),
-            (Err((error, _)), "connect") => (false, format!("Couldn't connect {name}"), error.clone()),
-            (Err((error, _)), _) => (false, format!("Couldn't disconnect {name}"), error.clone()),
+            (Err((error, _, _)), "connect") => (false, format!("Couldn't connect {name}"), error.clone()),
+            (Err((error, _, _)), _) => (false, format!("Couldn't disconnect {name}"), error.clone()),
         };
         // A missing opt-in file opens GitHub's page to create it.
         let page = match &result {
-            Err((_, Some(page))) => page.clone(),
+            Err((_, Some(page), _)) => page.clone(),
             _ => format!("https://github.com/{repo}/settings/actions/runners"),
         };
         announce(News::ended(ok), &result_line, &body, &page);
@@ -469,7 +474,18 @@ fn start_operation(command: &'static str, repo: String) {
         } else {
             format!("{result_line}: {body}")
         };
-        activity.finish(ok, &shown);
+        if uncertain {
+            if let Some(server) = config.server() {
+                activity::mark_uncertain(
+                    &format!("repo:{command}:{repo}"),
+                    &server.identity(),
+                    &server.label(),
+                );
+            }
+            activity.finish_unverified(&shown);
+        } else {
+            activity.finish(ok, &shown);
+        }
         LIST_AGAIN.store(true, Ordering::Relaxed);
         wake(Wake::Refresh);
     });
@@ -494,18 +510,25 @@ fn start_sync(repo: String, sha: String, config: config::Config) -> bool {
         return false;
     };
     if let Some(server) = config.server() {
-        activity.set_target(server);
+        if let Err(error) = activity.set_target(server) {
+            activity.finish(false, &error);
+            return false;
+        }
     }
     in_background(move || {
         let mut output = String::new();
+        let mut mutating = false;
         let result = stream_with_config(&config, &["sync", &repo], true, |line| {
+            mutating |= activity::numbered(line).is_some_and(|(number, _, _)| number >= 2);
             activity.step(line);
             output.push_str(line);
             output.push('\n');
         });
+        let uncertain =
+            result.as_ref().err().is_some_and(|error| error.uncertain) || (result.is_err() && mutating);
         let (ok, title, body) = match result {
             Ok(()) => (true, format!("Synced {name}"), sync_summary(&output)),
-            Err(error) => (false, format!("Couldn't sync {name}"), error),
+            Err(error) => (false, format!("Couldn't sync {name}"), error.message),
         };
         announce(
             News::ended(ok),
@@ -514,7 +537,14 @@ fn start_sync(repo: String, sha: String, config: config::Config) -> bool {
             &format!("https://github.com/{repo}/blob/HEAD/.github/runberth.json"),
         );
         let first = body.lines().next().unwrap_or_default();
-        activity.finish(ok, &format!("{title}: {first}"));
+        if uncertain {
+            if let Some(server) = config.server() {
+                activity::mark_uncertain(&format!("repo:sync:{repo}"), &server.identity(), &server.label());
+            }
+            activity.finish_unverified(&format!("{title}: {first}"));
+        } else {
+            activity.finish(ok, &format!("{title}: {first}"));
+        }
         wake(Wake::SyncFinished { repo, sha, ok });
     });
     true
@@ -550,16 +580,21 @@ fn run_operation(
     command: &str,
     repo: &str,
     activity: &activity::Handle,
-) -> Result<(), (String, Option<String>)> {
+) -> Result<(), (String, Option<String>, bool)> {
     if command == "connect" {
-        let token = token::read(config).map_err(|error| (error, None))?;
+        let token = token::read(config).map_err(|error| (error, None, false))?;
         github::GitHub::new(token)
             .check_manifest(repo)
-            .map_err(|missing| (missing.message, Some(missing.page)))?;
+            .map_err(|missing| (missing.message, Some(missing.page), false))?;
     }
     // Each line the server prints is the operation's latest step.
-    stream_with_config(config, &[command, repo], true, |line| activity.step(line))
-        .map_err(|error| (error, None))
+    let mut mutating = false;
+    stream_with_config(config, &[command, repo], true, |line| {
+        let threshold = if command == "connect" { 2 } else { 1 };
+        mutating |= activity::numbered(line).is_some_and(|(number, _, _)| number >= threshold);
+        activity.step(line);
+    })
+    .map_err(|error| (error.message, None, error.uncertain || mutating))
 }
 
 /// Passes each non-empty line of `output` to `line`, as it arrives. A
@@ -587,15 +622,30 @@ fn each_line(output: impl std::io::Read, mut line: impl FnMut(&str)) {
     emit(&mut current);
 }
 
+struct StreamFailure {
+    message: String,
+    /// SSH or the local stream ended without proving the remote command ended.
+    uncertain: bool,
+}
+
 fn stream_with_config(
     config: &config::Config,
     remote: &[&str],
     token: bool,
     mut line: impl FnMut(&str),
-) -> Result<(), String> {
-    let server = config.server().ok_or("No server set")?;
-    let token = if token { Some(token::read(config)?) } else { None };
-    let mut child = server::command(server, remote, false)?
+) -> Result<(), StreamFailure> {
+    let before = |message| StreamFailure {
+        message,
+        uncertain: false,
+    };
+    let server = config.server().ok_or_else(|| before("No server set".into()))?;
+    let token = if token {
+        Some(token::read(config).map_err(before)?)
+    } else {
+        None
+    };
+    let mut child = server::command(server, remote, false)
+        .map_err(before)?
         .stdin(if token.is_some() {
             Stdio::piped()
         } else {
@@ -604,11 +654,14 @@ fn stream_with_config(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|error| format!("Cannot run ssh: {error}"))?;
+        .map_err(|error| before(format!("Cannot run ssh: {error}")))?;
     if let (Some(token), Some(mut input)) = (token, child.stdin.take()) {
         input
             .write_all(format!("{token}\n").as_bytes())
-            .map_err(|error| format!("Cannot pass the token: {error}"))?;
+            .map_err(|error| StreamFailure {
+                message: format!("Cannot pass the token: {error}"),
+                uncertain: true,
+            })?;
     }
     // Read stderr alongside, so a chatty one cannot fill its pipe and stall
     // the server while stdout is read.
@@ -620,17 +673,18 @@ fn stream_with_config(
     });
     let stdout = child.stdout.take().expect("piped stdout");
     each_line(stdout, |text| line(text));
-    let status = child.wait().map_err(|error| error.to_string())?;
+    let status = child.wait().map_err(|error| StreamFailure {
+        message: error.to_string(),
+        uncertain: true,
+    })?;
     let errors = errors.join().unwrap_or_default();
     if status.success() {
         Ok(())
     } else {
-        Err(server::failure(
-            server.host.trim(),
-            remote[0],
-            status.code(),
-            &errors,
-        ))
+        Err(StreamFailure {
+            message: server::failure(server.host.trim(), remote[0], status.code(), &errors),
+            uncertain: status.code().is_none_or(|code| code == 255),
+        })
     }
 }
 
@@ -762,10 +816,16 @@ fn show_settings() {
 /// Removes Runberth from the server, as an activity with its steps: each line
 /// the server prints names one, or apt's package.
 /// A change to the server the app did not see end, as when it quit or
-/// crashed partway: said once, with what to do, and never started again.
+/// crashed partway: reported until verified, and never started again on its own.
 fn report_unfinished() {
-    let Some(unfinished) = activity::take_unfinished() else {
-        return;
+    let unfinished = match activity::take_unfinished() {
+        Ok(Some(unfinished)) => unfinished,
+        Ok(None) => return,
+        Err(error) => {
+            activity::mark_uncertain("unknown", "", "the server");
+            activity::record("interrupted", "Interrupted server change", false, &error);
+            return;
+        }
     };
     let target = if unfinished.target.is_empty() {
         "the server".to_owned()
@@ -901,7 +961,8 @@ fn cleanup_server(activity: activity::Handle, config: &config::Config, plan: &st
         |line| {
             activity.step(line);
         },
-    );
+    )
+    .map_err(|error| error.message);
     if result.is_ok() {
         let server = config.server().cloned();
         if let Ok(mut removed) = REMOVED.lock() {
@@ -938,7 +999,9 @@ fn install_in_app(args: &[String]) {
         Ok(target) => target,
         Err(error) => return finish_install(activity, change, Err(error), None),
     };
-    activity.set_target(&target);
+    if let Err(error) = activity.set_target(&target) {
+        return activity.finish(false, &error);
+    }
     let pinned = match serde_json::to_string(&target) {
         Ok(pinned) => pinned,
         Err(error) => return finish_install(activity, change, Err(error.to_string()), None),
@@ -1229,6 +1292,24 @@ fn check_repository_recovery(
                     if remote { "present" } else { "absent" }
                 ));
             }
+            if verb == "connect" {
+                if let Some(local) = local {
+                    runner_recovery_ready(status, local)?;
+                }
+            } else if !remote {
+                let packages = status
+                    .packages
+                    .as_ref()
+                    .ok_or("The server cannot report package requests")?;
+                if packages
+                    .values()
+                    .any(|requesters| requesters.iter().any(|requester| requester == repo))
+                {
+                    return Err(format!(
+                        "{repo}: runner is absent, but package requests remain; inspect cleanup before retrying"
+                    ));
+                }
+            }
             Ok(format!(
                 "{repo}: local runner {}, GitHub registration {}. State agrees; review before retrying",
                 if local.is_some() { "present" } else { "absent" },
@@ -1255,6 +1336,26 @@ fn check_repository_recovery(
         }
         _ => Err("Unknown interrupted repository operation".into()),
     }
+}
+
+fn runner_recovery_ready(status: &server::Status, runner: &server::Runner) -> Result<(), String> {
+    if !runner.ready {
+        return Err(format!(
+            "{}: registration exists, but the runner service or job hooks are incomplete; run connect again after inspection",
+            runner.repo
+        ));
+    }
+    if status.mode == "on-demand" {
+        if status.dock.as_deref() != Some("active") {
+            return Err("The on-demand dock is not running".into());
+        }
+    } else if runner.service != "active" {
+        return Err(format!(
+            "{}: runner service is {}; inspect it before retrying",
+            runner.repo, runner.service
+        ));
+    }
+    Ok(())
 }
 
 /// Sparkle keeps its own schedule in the macOS app; the release check
@@ -1649,6 +1750,25 @@ pub extern "C" fn runberth_app_main() -> c_int {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interrupted_connect_needs_a_ready_runner() {
+        let mut status = server::Status::parse(
+            r#"{"format":1,"version":"0.2.5","mode":"always-on","runners":[{"repo":"o/r","service":"active","ready":false}]}"#,
+        ).unwrap();
+        let runner = &status.runners.as_ref().unwrap()[0];
+        assert!(
+            runner_recovery_ready(&status, runner)
+                .unwrap_err()
+                .contains("incomplete")
+        );
+        status.runners.as_mut().unwrap()[0].ready = true;
+        let runner = &status.runners.as_ref().unwrap()[0];
+        assert!(runner_recovery_ready(&status, runner).is_ok());
+        status.runners.as_mut().unwrap()[0].service = "inactive".into();
+        let runner = &status.runners.as_ref().unwrap()[0];
+        assert!(runner_recovery_ready(&status, runner).is_err());
+    }
 
     #[test]
     fn interrupted_repository_work_keeps_its_own_recovery_kind() {
