@@ -1670,14 +1670,29 @@ static NSString *const CommandLinePath = @"/usr/local/bin/runberth";
     self.cleanupRunning = cleaning;
     [self refreshServer];
 }
+- (BOOL)serverStateMatchesFields {
+    NSDictionary *connection = self.serverState[@"connection"];
+    if (![connection isKindOfClass:NSDictionary.class])
+        return NO;
+    NSCharacterSet *space = NSCharacterSet.whitespaceAndNewlineCharacterSet;
+    NSString *key = [connection[@"key"] isKindOfClass:NSString.class] ? connection[@"key"] : @"";
+    NSString *port = [self.port.stringValue stringByTrimmingCharactersInSet:space];
+    if (!port.length || [port rangeOfCharacterFromSet:[[NSCharacterSet characterSetWithCharactersInString:@"0123456789"] invertedSet]].location != NSNotFound)
+        return NO;
+    return [connection[@"host"] isEqualToString:[self.host.stringValue stringByTrimmingCharactersInSet:space]] &&
+        [connection[@"user"] isEqualToString:[self.user.stringValue stringByTrimmingCharactersInSet:space]] &&
+        [connection[@"port"] integerValue] == self.port.integerValue &&
+        [key isEqualToString:[self.key.stringValue stringByTrimmingCharactersInSet:space]];
+}
 - (BOOL)serverHasRunberth {
-    NSString *state = self.serverState[@"state"];
+    NSString *state = [self serverStateMatchesFields] ? self.serverState[@"state"] : nil;
     return [state isEqualToString:@"installed"] || [state isEqualToString:@"unavailable"];
 }
-- (void)showServerLine:(NSString *)text symbol:(NSString *)symbol color:(NSColor *)color activity:(BOOL)activity {
-    BOOL failed = [symbol isEqualToString:@"xmark.circle.fill"];
-    BOOL installed = [symbol isEqualToString:@"checkmark.circle.fill"];
-    BOOL absent = [symbol isEqualToString:@"info.circle.fill"];
+- (void)showServerLine:(NSString *)text kind:(NSString *)kind symbol:(NSString *)symbol color:(NSColor *)color activity:(BOOL)activity {
+    BOOL failed = [kind isEqualToString:@"unreachable"];
+    BOOL installed = [kind isEqualToString:@"installed"];
+    BOOL absent = [kind isEqualToString:@"absent"];
+    BOOL unavailable = [kind isEqualToString:@"unavailable"];
     NSString *host = self.host.stringValue ?: @"";
     NSString *user = self.user.stringValue ?: @"";
     NSString *address = [NSString stringWithFormat:@"%@@%@", user, host];
@@ -1685,15 +1700,16 @@ static NSString *const CommandLinePath = @"/usr/local/bin/runberth";
     if (port.length && ![port isEqualToString:@"22"])
         address = [address stringByAppendingFormat:@":%@", port];
     self.connectionTitle.stringValue = failed ? @"Couldn’t connect to the server"
-        : installed ? @"Installed on the server" : absent ? @"Connected to the server" : text;
+        : installed ? @"Installed on the server" : absent ? @"Connected to the server"
+        : unavailable ? @"Connected · Runberth status unavailable" : text;
     self.connectionSubtitle.stringValue = absent
         ? [@"Runberth is not installed yet · " stringByAppendingString:address]
         : installed && [self.serverState[@"version"] length]
             ? [NSString stringWithFormat:@"Runberth %@ · %@", self.serverState[@"version"], address] : address;
-    self.errorLine.stringValue = failed ? text : @"";
-    self.errorLine.textColor = errorColor();
-    self.errorLine.hidden = !failed;
-    NSString *details = self.serverState[@"detail"] ?: text;
+    self.errorLine.stringValue = failed || unavailable ? text : @"";
+    self.errorLine.textColor = unavailable ? warningColor() : errorColor();
+    self.errorLine.hidden = !failed && !unavailable;
+    NSString *details = text;
     if (failed) {
         for (NSString *reason in @[@"Host key verification failed.", @"Permission denied", @"Connection refused",
                                    @"Connection timed out", @"Could not resolve hostname"]) {
@@ -1707,8 +1723,8 @@ static NSString *const CommandLinePath = @"/usr/local/bin/runberth";
         self.detailsButton.state = NSControlStateValueOff;
     }
     self.connectionDetails.stringValue = details;
-    self.detailsButton.hidden = !failed;
-    self.connectionDetails.hidden = !failed || self.detailsButton.state != NSControlStateValueOn;
+    self.detailsButton.hidden = !failed && !unavailable;
+    self.connectionDetails.hidden = (!failed && !unavailable) || self.detailsButton.state != NSControlStateValueOn;
     self.detailsButton.image = [NSImage imageWithSystemSymbolName:self.connectionDetails.hidden ? @"chevron.right" : @"chevron.down"
                                        accessibilityDescription:nil];
     self.statusIcon.image = symbol ? [NSImage imageWithSystemSymbolName:symbol accessibilityDescription:nil] : nil;
@@ -1732,60 +1748,53 @@ static NSString *const CommandLinePath = @"/usr/local/bin/runberth";
     [pane.view layoutSubtreeIfNeeded];
     pane.preferredContentSize = pane.view.fittingSize;
 }
-/* The Server tab from what is known: the line under the buttons, which of
- * Install Runberth… and Update Server… the button is, and whether cleanup
- * is available, with why not. In order: a settings error, work under way,
- * the connection test's result, then the server's state. */
+/* Render the explicit result for these connection fields. A settings error
+ * or active operation takes precedence; test outcomes stay in Activity. */
 - (void)refreshServer {
-    NSString *state = self.serverState[@"state"];
+    BOOL current = [self serverStateMatchesFields];
+    NSString *state = current ? self.serverState[@"state"] : self.host.stringValue.length ? @"checking" : @"none";
     NSString *detail = self.serverState[@"detail"] ?: @"";
-    NSDictionary *running = nil, *latest = self.activities.lastObject;
+    NSDictionary *running = nil;
     for (NSDictionary *activity in self.activities)
         if ([activity[@"running"] boolValue])
             running = activity;
 
     if (self.settingsError.length) {
-        [self showServerLine:self.settingsError
+        [self showServerLine:self.settingsError kind:@"settings-error"
                       symbol:@"exclamationmark.triangle.fill"
                        color:errorColor()
                     activity:NO];
     } else if (running) {
         NSString *key = running[@"key"];
         BOOL mutation = [key isEqualToString:@"install"] || [key isEqualToString:@"cleanup"];
-        [self showServerLine:[NSString stringWithFormat:@"%@…", running[@"title"]]
+        [self showServerLine:[NSString stringWithFormat:@"%@…", running[@"title"]] kind:@"working"
                       symbol:@"clock"
                        color:NSColor.secondaryLabelColor
                     activity:mutation];
-    } else if ([latest[@"key"] isEqualToString:@"test"] && [latest[@"test_current"] boolValue]) {
-        BOOL ok = [latest[@"ok"] boolValue], notice = [latest[@"notice"] boolValue];
-        [self showServerLine:latest[@"result"] ?: @""
-                      symbol:notice ? @"info.circle.fill" : ok ? @"checkmark.circle.fill" : @"xmark.circle.fill"
-                       color:notice ? NSColor.controlAccentColor : ok ? successColor() : errorColor()
-                    activity:NO];
     } else if ([state isEqualToString:@"installed"]) {
-        [self showServerLine:[NSString stringWithFormat:@"Installed · Runberth %@", self.serverState[@"version"]]
+        [self showServerLine:[NSString stringWithFormat:@"Installed · Runberth %@", self.serverState[@"version"]] kind:@"installed"
                       symbol:@"checkmark.circle.fill"
                        color:successColor()
                     activity:NO];
     } else if ([state isEqualToString:@"absent"]) {
-        [self showServerLine:@"Connected · Runberth is not installed"
+        [self showServerLine:@"Connected · Runberth is not installed" kind:@"absent"
                       symbol:@"info.circle.fill"
                        color:NSColor.controlAccentColor
                     activity:NO];
     } else if ([state isEqualToString:@"unavailable"]) {
-        [self showServerLine:[@"Runberth status unavailable: " stringByAppendingString:detail]
+        [self showServerLine:[@"Runberth status unavailable: " stringByAppendingString:detail] kind:@"unavailable"
                       symbol:@"exclamationmark.triangle.fill"
                        color:warningColor()
                     activity:NO];
     } else if ([state isEqualToString:@"unreachable"]) {
-        [self showServerLine:[@"Unreachable: " stringByAppendingString:detail]
+        [self showServerLine:[@"Unreachable: " stringByAppendingString:detail] kind:@"unreachable"
                       symbol:@"xmark.circle.fill"
                        color:errorColor()
                     activity:NO];
     } else if ([state isEqualToString:@"none"]) {
-        [self showServerLine:@"Enter the server's host to connect." symbol:nil color:nil activity:NO];
+        [self showServerLine:@"Enter the server's host to connect." kind:@"none" symbol:nil color:nil activity:NO];
     } else {
-        [self showServerLine:@"Checking the server…" symbol:nil color:nil activity:NO];
+        [self showServerLine:@"Checking the server…" kind:@"checking" symbol:nil color:nil activity:NO];
     }
 
     // Install on a server without Runberth; update one that has it, which
@@ -1813,7 +1822,7 @@ static NSString *const CommandLinePath = @"/usr/local/bin/runberth";
     BOOL busy = running != nil || changeRunning();
     self.testButton.enabled = !busy && self.host.stringValue.length > 0;
     self.installButton.enabled = self.installButton.enabled && !busy;
-    self.installButton.hidden = !self.detailsButton.hidden || (!has && ![state isEqualToString:@"absent"]);
+    self.installButton.hidden = !has && ![state isEqualToString:@"absent"];
     self.installButton.bezelColor = [state isEqualToString:@"absent"] ? NSColor.controlAccentColor : nil;
     [self resizeServerPane];
 }
@@ -2274,6 +2283,11 @@ static NSString *shellQuoted(NSString *path) {
         self.saveTokenButton.enabled = self.token.stringValue.length > 0;
         return;
     }
+    if (notification.object == self.host || notification.object == self.user ||
+        notification.object == self.port || notification.object == self.key) {
+        self.serverState = nil;
+        [self refreshServer];
+    }
     if (notification.object == self.tokenCommand)
         [self showTokenSource];
     [self.saveTimer invalidate];
@@ -2303,6 +2317,8 @@ static NSString *shellQuoted(NSString *path) {
                     if (response != NSModalResponseOK)
                         return;
                     self.key.stringValue = [panel.URL.path stringByAbbreviatingWithTildeInPath];
+                    self.serverState = nil;
+                    [self refreshServer];
                     [self save];
                   }];
 }

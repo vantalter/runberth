@@ -892,6 +892,27 @@ fn server_state(result: Option<&Result<server::Status, server::Fault>>) -> serde
     }
 }
 
+/// Every displayed result carries the exact connection it checked.
+fn bound_server_state(
+    server: Option<&config::Server>,
+    result: Option<&Result<server::Status, server::Fault>>,
+) -> serde_json::Value {
+    let mut state = server_state(result);
+    state["connection"] = serde_json::to_value(server).expect("Server serializes");
+    state
+}
+
+fn publish_server_state(
+    server: Option<&config::Server>,
+    result: Option<&Result<server::Status, server::Fault>>,
+) {
+    let state = bound_server_state(server, result);
+    if let Ok(mut last) = SERVER_STATE.lock() {
+        *last = Some(state.clone());
+    }
+    native::settings_status(&json!({"server_state": state}).to_string());
+}
+
 /// The server's cleanup plan, read without changing anything, and the
 /// server it came from.
 fn read_plan() -> Result<(config::Config, String), String> {
@@ -1226,7 +1247,9 @@ fn test_connection() {
         if let Ok(mut tested) = TESTED_SERVER.lock() {
             *tested = Some((activity.id(), server.clone()));
         }
-        match server::check(&server) {
+        let result = server::check(&server);
+        publish_server_state(Some(&server), Some(&result));
+        match result {
             Ok(status) => {
                 activity::clear_uncertain("install", &server.identity());
                 if let Some(kind) = activity::uncertain_kind(&server.identity()) {
@@ -1522,14 +1545,7 @@ impl Poller {
         if INSTALLED.swap(installed, Ordering::Relaxed) != installed {
             native::settings_status(&json!({"installed": installed}).to_string());
         }
-        let state = server_state(result.as_ref());
-        let changed = SERVER_STATE
-            .lock()
-            .map(|mut last| last.replace(state.clone()).as_ref() != Some(&state))
-            .unwrap_or(false);
-        if changed {
-            native::settings_status(&json!({"server_state": state}).to_string());
-        }
+        publish_server_state(server.as_ref(), result.as_ref());
         let removed = REMOVED.lock().is_ok_and(|mut removed| {
             // Answering again, as after a new install, or another server.
             if removed.as_ref() != server.as_ref() || matches!(result, Some(Ok(_))) {
@@ -1910,6 +1926,47 @@ mod tests {
         changed = first;
         changed.key = Some("another-key".into());
         assert!(!test_matches(7, Some(&test), Some(&changed)));
+    }
+
+    #[test]
+    fn connection_cards_keep_failure_kind_and_exact_connection() {
+        let first = server("first");
+        let unavailable = bound_server_state(
+            Some(&first),
+            Some(&Err(server::Fault::Unavailable("sudo denied".into()))),
+        );
+        assert_eq!(unavailable["state"], "unavailable");
+        assert_eq!(unavailable["detail"], "sudo denied");
+        assert_eq!(unavailable["connection"], serde_json::to_value(&first).unwrap());
+        let unreachable = bound_server_state(
+            Some(&first),
+            Some(&Err(server::Fault::Unreachable("host key failed".into()))),
+        );
+        assert_eq!(unreachable["state"], "unreachable");
+        for changed in [
+            config::Server {
+                host: "second".into(),
+                ..first.clone()
+            },
+            config::Server {
+                user: "other".into(),
+                ..first.clone()
+            },
+            config::Server {
+                port: 2222,
+                ..first.clone()
+            },
+            config::Server {
+                key: Some("other-key".into()),
+                ..first.clone()
+            },
+        ] {
+            assert_ne!(
+                unavailable["connection"],
+                bound_server_state(Some(&changed), None)["connection"]
+            );
+        }
+        assert!(bound_server_state(None, None)["connection"].is_null());
     }
 
     #[test]
