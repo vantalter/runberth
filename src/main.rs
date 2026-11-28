@@ -135,6 +135,22 @@ fn run_cleanup(flags: &[&str]) -> Result<()> {
     )
 }
 
+fn package_job_lock(command: &str, lock: &Path, registry: &Path) -> Result<Option<std::fs::File>> {
+    if !matches!(
+        command,
+        "connect" | "sync" | "add-packages" | "track-packages" | "install-host"
+    ) {
+        return Ok(None);
+    }
+    // Configuration is written before the lock during first installation.
+    // Only existing runner services make a missing lock unsafe to recreate.
+    let services_exist = cleanup::inventory(registry)?
+        .runners
+        .iter()
+        .any(|runner| runner.unit.is_some());
+    cleanup::lock_idle_job(lock, services_exist)
+}
+
 /// Run a command; `Some(code)` passes a child's exit code through.
 fn dispatch(args: &[&str]) -> Result<Option<i32>> {
     let management = matches!(
@@ -159,14 +175,11 @@ fn dispatch(args: &[&str]) -> Result<Option<i32>> {
     // Package changes share the build gate so apt cannot compete with a job
     // or remove tools between its steps. Refuse before emitting sync progress
     // so the desktop can retry a busy host automatically.
-    let _job_lock = if system::is_root()
-        && matches!(
-            args.first().copied(),
-            Some("connect" | "sync" | "add-packages" | "install-host")
-        ) {
-        cleanup::lock_idle_job(
+    let _job_lock = if system::is_root() {
+        package_job_lock(
+            args.first().copied().unwrap_or_default(),
             Path::new(paths::LOCK_FILE),
-            Path::new(paths::HOST_CONFIG).exists(),
+            Path::new(paths::REGISTRY),
         )?
     } else {
         None
@@ -261,5 +274,52 @@ fn main() -> ExitCode {
             eprintln!("runberth {command}: {error}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::fd::AsRawFd;
+
+    #[test]
+    fn package_commands_refuse_an_active_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = dir.path().join("host.lock");
+        let held = std::fs::File::create(&lock).unwrap();
+        assert!(runberth::gate::try_lock(held.as_raw_fd()).unwrap());
+        for command in [
+            "connect",
+            "sync",
+            "add-packages",
+            "track-packages",
+            "install-host",
+        ] {
+            assert!(
+                package_job_lock(command, &lock, &dir.path().join("registry")).is_err(),
+                "{command}"
+            );
+        }
+        drop(held);
+        assert!(
+            package_job_lock("track-packages", &lock, &dir.path().join("registry"))
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn interrupted_install_without_runner_services_can_recreate_missing_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("host.json"), "{}").unwrap();
+        assert!(
+            package_job_lock(
+                "install-host",
+                &dir.path().join("host.lock"),
+                &dir.path().join("registry")
+            )
+            .unwrap()
+            .is_none()
+        );
     }
 }

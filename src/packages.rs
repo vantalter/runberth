@@ -127,8 +127,8 @@ pub fn plan(
 pub struct Report {
     pub installed: Vec<String>,
     pub removed: Vec<String>,
-    /// Released packages left installed: purging them would remove
-    /// packages Runberth did not install.
+    /// Released packages left installed: purging would remove unowned or
+    /// still-requested packages.
     pub kept: Vec<String>,
 }
 
@@ -142,7 +142,7 @@ impl Report {
         }
         if !self.kept.is_empty() {
             println!(
-                "Kept {}: removing it would also remove packages Runberth did not install",
+                "Kept {}: removing it would also remove packages still needed or not installed by Runberth",
                 self.kept.join(" ")
             );
         }
@@ -203,7 +203,7 @@ pub fn request(registry: &Registry, requester: &str, wanted: &[String]) -> Resul
         let tracked: Vec<String> =
             crate::registry::read_record(&registry.packages_path())?.unwrap_or_default();
         let tracked: Vec<&str> = tracked.iter().map(String::as_str).collect();
-        if untracked_removals(&simulation, &tracked, native.trim()).is_empty() {
+        if purge_is_safe(&simulation, &tracked, native.trim(), &plan.requests) {
             let mut purge = vec!["purge", "-y", "--autoremove", "--"];
             purge.extend(plan.release.iter().map(String::as_str));
             system::run("apt-get", &purge)?;
@@ -260,9 +260,51 @@ pub fn untracked_removals(simulation: &str, tracked: &[&str], native: &str) -> V
         .collect()
 }
 
+/// Protect both host-owned packages and every remaining repository request,
+/// including requested packages that apt still marks as automatic dependencies.
+fn purge_is_safe(simulation: &str, tracked: &[&str], native: &str, requests: &Requests) -> bool {
+    let needed: BTreeSet<&str> = requests.keys().map(|name| canonical(name, native)).collect();
+    untracked_removals(simulation, tracked, native).is_empty()
+        && simulated_removals(simulation)
+            .iter()
+            .all(|name| !needed.contains(canonical(name, native)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn autoremove_preserves_another_repositories_requested_dependency() {
+        let requests = Requests::from([
+            ("jq".into(), set(&["o/app"])),
+            ("libjq1".into(), set(&["o/site"])),
+        ]);
+        let dropped = plan(
+            &requests,
+            "o/app",
+            &[],
+            &set(&["jq", "libjq1"]),
+            &set(&["jq", "libjq1"]),
+        );
+        assert_eq!(dropped.release, ["jq"]);
+        let simulation = "Purg jq [1]
+Remv libjq1:amd64 [1]
+";
+        assert!(!purge_is_safe(
+            simulation,
+            &["jq", "libjq1"],
+            "amd64",
+            &dropped.requests
+        ));
+        assert!(purge_is_safe(
+            simulation,
+            &["jq", "libjq1"],
+            "amd64",
+            &Requests::new()
+        ));
+        assert!(!purge_is_safe(simulation, &["jq"], "amd64", &Requests::new()));
+    }
 
     #[test]
     fn installed_listing() {
