@@ -156,6 +156,21 @@ fn dispatch(args: &[&str]) -> Result<Option<i32>> {
     } else {
         None
     };
+    // Package changes share the build gate so apt cannot compete with a job
+    // or remove tools between its steps. Refuse before emitting sync progress
+    // so the desktop can retry a busy host automatically.
+    let _job_lock = if system::is_root()
+        && matches!(
+            args.first().copied(),
+            Some("connect" | "sync" | "add-packages" | "install-host")
+        ) {
+        cleanup::lock_idle_job(
+            Path::new(paths::LOCK_FILE),
+            Path::new(paths::HOST_CONFIG).exists(),
+        )?
+    } else {
+        None
+    };
     match args {
         ["preflight"] => preflight::preflight()?,
         ["install-host", rest @ ..] => install_host::install_host(Path::new(&config_arg(rest)?))?,

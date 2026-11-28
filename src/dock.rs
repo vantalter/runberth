@@ -360,14 +360,24 @@ pub fn disable() -> Result<()> {
     system::require_root("/opt/runberth/bin/runberth on-demand off")?;
     system::require_installed()?;
     let inventory = cleanup::inventory(Path::new(paths::REGISTRY))?;
+    let was_running = pause_dock()?;
+    let started = (|| {
+        for runner in &inventory.runners {
+            system::run("systemctl", &["enable", "--now", &unit_name(&runner.entry.repo)])?;
+        }
+        Ok(())
+    })();
+    if let Err(error) = started {
+        if let Err(resume) = resume_dock(was_running) {
+            bail!("{error}; also could not resume the dock: {resume}");
+        }
+        return Err(error);
+    }
+    // Keep recovery possible until all persistent listeners have started.
     if on_demand() {
-        // Closes the dock's sessions before the runners open their own.
         system::run("systemctl", &["disable", "--now", DOCK_UNIT])?;
         system::remove_file_if_present(&unit_path())?;
         system::run("systemctl", &["daemon-reload"])?;
-    }
-    for runner in &inventory.runners {
-        system::run("systemctl", &["enable", "--now", &unit_name(&runner.entry.repo)])?;
     }
     println!("On-demand runners off: every connected runner runs all the time");
     Ok(())

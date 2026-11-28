@@ -491,7 +491,7 @@ pub fn disconnect(repo: &str, api: Option<&dyn Api>, github_removed: bool) -> Re
     Ok(())
 }
 
-fn lock_idle_job(path: &Path, services_exist: bool) -> Result<Option<File>> {
+pub fn lock_idle_job(path: &Path, services_exist: bool) -> Result<Option<File>> {
     if system::present(path) {
         if system::is_symlink(path) {
             bail!("Job lock is a symlink: {}", path.display());
@@ -550,29 +550,41 @@ pub fn execute(inventory: &Inventory, api: Option<&dyn Api>, github_removed: boo
     // Each step says what it does before it starts: the desktop app shows
     // these lines while a cleanup of several minutes runs.
     use crate::progress::{CLEANUP, step};
-    step(1, CLEANUP, "Stopping the on-demand dock");
+    step(1, CLEANUP, "Closing the on-demand sessions");
+    let dock_was_running = crate::dock::pause_dock()?;
+    // Keep services and the dock configuration intact until GitHub accepts
+    // removal. A rejected token must not switch every repository offline.
+    let unregister_result = (|| {
+        if let (false, Some(api)) = (github_removed, api) {
+            for runner in &inventory.runners {
+                unregister(api, runner)?;
+            }
+        }
+        Ok(())
+    })();
+    if let Err(error) = unregister_result {
+        if let Err(resume) = crate::dock::resume_dock(dock_was_running) {
+            bail!("{error}; also could not resume the dock: {resume}");
+        }
+        return Err(error);
+    }
+    step(2, CLEANUP, "Stopping the runners");
     if crate::dock::on_demand() {
         system::run("systemctl", &["disable", "--now", crate::dock::DOCK_UNIT])?;
         system::remove_file_if_present(&crate::dock::unit_path())?;
         system::run("systemctl", &["daemon-reload"])?;
     }
-
-    // Stop all jobs before removing registrations and files. Never execute a
-    // user-writable svc.sh as root; use the verified systemd unit names.
-    step(2, CLEANUP, "Stopping the runners");
     for unit in inventory
         .runners
         .iter()
         .filter_map(|runner| runner.unit.as_deref())
     {
+        if crate::dock::worker_running(unit) {
+            bail!("A job worker appeared in {unit}; retry cleanup after it finishes");
+        }
         system::run("systemctl", &["stop", unit])?;
     }
-    step(3, CLEANUP, "Removing the runners' GitHub registrations");
-    if let (false, Some(api)) = (github_removed, api) {
-        for runner in &inventory.runners {
-            unregister(api, runner)?;
-        }
-    }
+    step(3, CLEANUP, "Removing runner services");
     for unit in inventory
         .runners
         .iter()
