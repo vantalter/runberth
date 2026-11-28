@@ -9,7 +9,8 @@
 //! instead of one resident .NET listener each.
 
 use std::collections::BTreeSet;
-use std::fs;
+use std::fs::{self, File, OpenOptions};
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -55,6 +56,9 @@ pub trait Services {
     fn is_active(&self, unit: &str) -> bool;
     fn start(&self, unit: &str) -> Result<()>;
     fn stop(&self, unit: &str) -> Result<()>;
+    /// Stop only after checking again under the host job lock. A job may
+    /// have started since the last idle observation.
+    fn stop_if_idle(&self, runner_id: &str, unit: &str) -> Result<bool>;
     /// A job is running: the lock is held for this runner or a worker exists.
     fn busy(&self, runner_id: &str, unit: &str) -> bool;
 }
@@ -85,10 +89,16 @@ pub fn tend(
             if services.busy(runner_id, &unit) {
                 last_busy = Instant::now();
             } else if last_busy.elapsed() >= idle {
-                println!("{repo}: runner idle for {}s; stopping it", idle.as_secs());
-                if let Err(error) = services.stop(&unit) {
-                    println!("{repo}: stopping the runner failed: {error}");
+                match services.stop_if_idle(runner_id, &unit) {
+                    Ok(true) => {
+                        println!("{repo}: runner idle for {}s; stopped it", idle.as_secs());
+                        continue;
+                    }
+                    Ok(false) if services.busy(runner_id, &unit) => last_busy = Instant::now(),
+                    Ok(false) => {}
+                    Err(error) => println!("{repo}: stopping the runner failed: {error}"),
                 }
+                pause(watch, stop);
                 continue;
             }
             pause(watch, stop);
@@ -206,6 +216,28 @@ impl Services for Systemd {
         system::run("systemctl", &["stop", unit])
     }
 
+    fn stop_if_idle(&self, runner_id: &str, unit: &str) -> Result<bool> {
+        let lock_path = Path::new(paths::LOCK_FILE);
+        if system::is_symlink(lock_path) || !lock_path.is_file() {
+            bail!("Job lock is missing or invalid: {}", lock_path.display());
+        }
+        let lock: File = OpenOptions::new().read(true).write(true).open(lock_path)?;
+        if !gate::try_lock(lock.as_raw_fd())? {
+            return Ok(false);
+        }
+        if self.busy(runner_id, unit) {
+            return Ok(false);
+        }
+        // A just-assigned job can have a Worker before its start hook takes
+        // the lock. Give that transition time, then check the cgroup again.
+        sleep(Duration::from_secs(2));
+        if self.busy(runner_id, unit) {
+            return Ok(false);
+        }
+        system::run("systemctl", &["stop", unit])?;
+        Ok(true)
+    }
+
     fn busy(&self, runner_id: &str, unit: &str) -> bool {
         let leased = status::lock_holders(Path::new(paths::STATE_ROOT))
             .is_some_and(|holders| holders.iter().any(|holder| holder.runner_id == runner_id));
@@ -269,28 +301,53 @@ pub fn resume_dock(was_running: bool) -> Result<()> {
     Ok(())
 }
 
-/// Switch to on-demand runners: stop every idle runner and let the dock
-/// start each one when work arrives.
+/// Switch to on-demand runners. The dock takes over active listeners and
+/// stops them after they become idle; switching modes never stops a job.
 pub fn enable(idle_minutes: u64) -> Result<()> {
     system::require_root("/opt/runberth/bin/runberth on-demand on [--idle-minutes N]")?;
     system::require_installed()?;
     let inventory = cleanup::inventory(Path::new(paths::REGISTRY))?;
+    let path = unit_path();
+    let old_unit = if path.exists() {
+        Some(fs::read(&path)?)
+    } else {
+        None
+    };
+    let started = (|| {
+        system::write_atomic(&path, unit_text(idle_minutes.max(1)).as_bytes(), 0o644)?;
+        system::run("systemctl", &["daemon-reload"])?;
+        system::run("systemctl", &["enable", DOCK_UNIT])?;
+        system::run("systemctl", &["restart", DOCK_UNIT])
+    })();
+    if let Err(error) = started {
+        let restored = (|| {
+            if let Some(old_unit) = old_unit {
+                system::write_atomic(&path, &old_unit, 0o644)?;
+                system::run("systemctl", &["daemon-reload"])?;
+                system::run("systemctl", &["restart", DOCK_UNIT])
+            } else {
+                if let Err(error) = system::run("systemctl", &["disable", "--now", DOCK_UNIT])
+                    && Systemd.is_active(DOCK_UNIT)
+                {
+                    return Err(error);
+                }
+                system::remove_file_if_present(&path)?;
+                system::run("systemctl", &["daemon-reload"])
+            }
+        })();
+        return match restored {
+            Ok(()) => Err(error),
+            Err(restore) => Err(crate::error::Error(format!(
+                "{error}; also could not restore the previous runner mode: {restore}"
+            ))),
+        };
+    }
     for runner in &inventory.runners {
         let unit = unit_name(&runner.entry.repo);
-        if Systemd.is_active(&unit) && Systemd.busy(&runner.entry.runner_id, &unit) {
-            bail!(
-                "A job is running on {}'s runner; switch when it has finished",
-                runner.entry.repo
-            );
-        }
+        // Disabling boot start does not stop a listener already serving a
+        // job. The dock observes it and stops it after the idle interval.
+        system::run("systemctl", &["disable", &unit])?;
     }
-    system::write_atomic(&unit_path(), unit_text(idle_minutes.max(1)).as_bytes(), 0o644)?;
-    system::run("systemctl", &["daemon-reload"])?;
-    for runner in &inventory.runners {
-        system::run("systemctl", &["disable", "--now", &unit_name(&runner.entry.repo)])?;
-    }
-    system::run("systemctl", &["enable", DOCK_UNIT])?;
-    system::run("systemctl", &["restart", DOCK_UNIT])?;
     println!(
         "On-demand runners on: the dock starts a runner when work arrives and stops it after {} idle minutes",
         idle_minutes.max(1)
@@ -392,6 +449,8 @@ mod tests {
         busy_checks: RefCell<u32>,
         log: Mutex<Vec<String>>,
         fail_start: bool,
+        busy_at_stop_once: RefCell<bool>,
+        stop_attempts: RefCell<u32>,
     }
 
     impl Services for FakeUnit {
@@ -410,6 +469,14 @@ mod tests {
             self.log.lock().unwrap().push(format!("stop {unit}"));
             *self.active.borrow_mut() = false;
             Ok(())
+        }
+        fn stop_if_idle(&self, _: &str, unit: &str) -> Result<bool> {
+            *self.stop_attempts.borrow_mut() += 1;
+            if self.busy_at_stop_once.replace(false) {
+                return Ok(false);
+            }
+            self.stop(unit)?;
+            Ok(true)
         }
         fn busy(&self, _: &str, _: &str) -> bool {
             let mut checks = self.busy_checks.borrow_mut();
@@ -487,6 +554,18 @@ mod tests {
         };
         *unit.active.borrow_mut() = true;
         run(vec![], &unit);
+        assert_eq!(*unit.log.lock().unwrap(), [format!("stop {UNIT}")]);
+    }
+
+    #[test]
+    fn a_job_that_starts_during_the_stop_check_keeps_its_runner() {
+        let unit = FakeUnit {
+            busy_at_stop_once: RefCell::new(true),
+            ..FakeUnit::default()
+        };
+        *unit.active.borrow_mut() = true;
+        run(vec![], &unit);
+        assert_eq!(*unit.stop_attempts.borrow(), 2);
         assert_eq!(*unit.log.lock().unwrap(), [format!("stop {UNIT}")]);
     }
 

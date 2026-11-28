@@ -1285,6 +1285,9 @@ fn check_repository_recovery(
     match verb {
         "connect" | "disconnect" => {
             let remote = github.runner_exists(repo)?;
+            if let Some(retry) = partial_repository_recovery(status, local, verb, repo, remote)? {
+                return Ok(retry);
+            }
             if local.is_some() != remote {
                 return Err(format!(
                     "{repo}: local runner {}, GitHub registration {}; inspect both before retrying",
@@ -1336,6 +1339,40 @@ fn check_repository_recovery(
         }
         _ => Err("Unknown interrupted repository operation".into()),
     }
+}
+
+/// A failed change may have committed its registry entry but not its final
+/// runner state. Clear the interruption guard only when the old service is
+/// inactive and no job holds the host lock, so the matching menu action can
+/// finish the change.
+fn partial_repository_recovery(
+    status: &server::Status,
+    local: Option<&server::Runner>,
+    verb: &str,
+    repo: &str,
+    remote: bool,
+) -> Result<Option<String>, String> {
+    let Some(local) = local else { return Ok(None) };
+    let retry = if verb == "connect" && !local.ready {
+        Some("runner setup is incomplete; choose Finish Connection to retry")
+    } else if verb == "disconnect" && !remote {
+        Some("runner removal is incomplete; choose Disconnect to retry")
+    } else {
+        None
+    };
+    let Some(retry) = retry else { return Ok(None) };
+    let holders = status
+        .lock
+        .as_ref()
+        .ok_or("The server cannot report the job lock")?;
+    if !matches!(local.service.as_str(), "inactive" | "failed" | "unknown")
+        || holders.iter().any(|holder| holder.repo.as_deref() == Some(repo))
+    {
+        return Err(format!(
+            "{repo}: runner change is incomplete, but its service or job is active; inspect it before retrying"
+        ));
+    }
+    Ok(Some(format!("{repo}: {retry}")))
 }
 
 fn runner_recovery_ready(status: &server::Status, runner: &server::Runner) -> Result<(), String> {
@@ -1768,6 +1805,33 @@ mod tests {
         status.runners.as_mut().unwrap()[0].service = "inactive".into();
         let runner = &status.runners.as_ref().unwrap()[0];
         assert!(runner_recovery_ready(&status, runner).is_err());
+    }
+
+    #[test]
+    fn interrupted_partial_runner_change_can_be_retried_when_idle() {
+        let mut status = server::Status::parse(
+            r#"{"format":1,"version":"0.2.5","mode":"always-on","lock":[],"runners":[{"repo":"o/r","service":"inactive","ready":false}]}"#,
+        ).unwrap();
+        let runner = &status.runners.as_ref().unwrap()[0];
+        assert!(
+            partial_repository_recovery(&status, Some(runner), "connect", "o/r", false)
+                .unwrap()
+                .unwrap()
+                .contains("Finish Connection")
+        );
+        assert!(
+            partial_repository_recovery(&status, Some(runner), "disconnect", "o/r", false)
+                .unwrap()
+                .unwrap()
+                .contains("Disconnect")
+        );
+        status.runners.as_mut().unwrap()[0].service = "active".into();
+        let runner = &status.runners.as_ref().unwrap()[0];
+        assert!(partial_repository_recovery(&status, Some(runner), "connect", "o/r", false).is_err());
+        status.runners.as_mut().unwrap()[0].service = "inactive".into();
+        status.lock = None;
+        let runner = &status.runners.as_ref().unwrap()[0];
+        assert!(partial_repository_recovery(&status, Some(runner), "connect", "o/r", false).is_err());
     }
 
     #[test]

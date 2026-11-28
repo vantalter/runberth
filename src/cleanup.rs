@@ -466,12 +466,17 @@ pub fn disconnect(repo: &str, api: Option<&dyn Api>, github_removed: bool) -> Re
         }
         remove_account(entry)?;
         system::remove_tree(&Path::new(paths::STATE_ROOT).join(&entry.runner_id))?;
+        // Keep the runner record until its package requests are released.
+        // If apt fails, a second disconnect can finish the partial removal.
+        step(4, DISCONNECT, "Removing packages nothing needs");
+        let registry = crate::registry::Registry::host();
+        crate::packages::request(&registry, repo, &[])?.print(repo);
         let record = inventory
             .root
             .join("runners")
             .join(format!("{}.json", entry.runner_id));
         system::remove_file_if_present(&record)?;
-        crate::registry::Registry::host().set_manifest(repo, None)?;
+        registry.set_manifest(repo, None)?;
         Ok(())
     })();
     drop(lock);
@@ -481,14 +486,6 @@ pub fn disconnect(repo: &str, api: Option<&dyn Api>, github_removed: bool) -> Re
         (Err(error), _) => return Err(error),
         (Ok(()), Err(resume)) => return Err(resume),
         (Ok(()), Ok(())) => {}
-    }
-    // The dock can serve other repositories while apt removes this one's
-    // packages. A failed purge leaves the tracked packages for cleanup.
-    crate::progress::step(4, crate::progress::DISCONNECT, "Removing packages nothing needs");
-    let registry = crate::registry::Registry::host();
-    match crate::packages::request(&registry, repo, &[]) {
-        Ok(report) => report.print(repo),
-        Err(error) => eprintln!("Left {repo}'s packages installed: {error}"),
     }
     println!("Disconnected {repo}. Remove .github/runberth.json there if it should not reconnect.");
     Ok(())

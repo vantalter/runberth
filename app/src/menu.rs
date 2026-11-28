@@ -164,9 +164,17 @@ fn repo_item(
             format!("{} {name} — {}", mark(latest), run_label_short(latest, now))
         }
     };
+    let incomplete = server.is_some() && view.runner.as_ref().is_some_and(|runner| !runner.ready);
+    let label = if incomplete {
+        format!("{name} — connection incomplete")
+    } else {
+        label
+    };
     let mut status = Vec::new();
     if server.is_none() {
         status.push("Server unreachable — runner state unknown".to_owned());
+    } else if incomplete {
+        status.push("Runner setup did not finish".to_owned());
     } else if let Some(holder) = holder {
         status.push(format!(
             "Running on the server for {}",
@@ -198,6 +206,9 @@ fn repo_item(
     if let Some(verb) = operation {
         items.push(builder.info(format!("{verb}…")));
         return builder.submenu(format!("{name} — {}…", verb.to_lowercase()), items);
+    }
+    if incomplete {
+        items.push(builder.item("Finish Connection", Action::Connect(view.repo.clone())));
     }
     // A second item to choose confirms it: disconnecting cannot be undone.
     let confirm = vec![
@@ -710,6 +721,18 @@ mod tests {
         assert_eq!(actions[&id], Action::Disconnect("o/r".into()));
         let id = find(repo, "Show Logs")["id"].as_u64().unwrap() as u32;
         assert_eq!(actions[&id], Action::Logs("o/r".into()));
+    }
+
+    #[test]
+    fn incomplete_connection_can_be_retried_from_its_repository() {
+        let mut pending = view(Some(Ok(status(vec![]))), vec![]);
+        pending.repos[0].runner.as_mut().unwrap().ready = false;
+        let (menu, actions) = build(&pending);
+        let repo = find(&menu["items"], "r — connection incomplete");
+        let retry = find(&repo["children"], "Finish Connection");
+        let id = retry["id"].as_u64().unwrap() as u32;
+        assert_eq!(actions[&id], Action::Connect("o/r".into()));
+        assert!(labels(&repo["children"]).contains(&"Runner setup did not finish".to_owned()));
     }
 
     #[test]

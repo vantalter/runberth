@@ -110,7 +110,7 @@ scripts/vps.sh on-demand off                # back to always-running runners
 
 `runberth update` keeps the mode and restarts the dock. `install-vps.sh --on-demand` turns it on from a checkout.
 
-The dock waits on each runner's behalf with that runner's own credentials. When a job arrives it closes its connection without taking the job, and the runner it starts receives the job from GitHub. After 10 idle minutes (`on-demand on --idle-minutes N`) the dock stops the runner again. A job therefore waits for the runner to start, typically 5 to 15 seconds. This relies on the part of GitHub's runner protocol that waits for work, which GitHub does not document; a GitHub change could break it, and `on-demand off` returns to the standard setup.
+The dock waits on each runner's behalf with that runner's own credentials. When a job arrives it closes its connection without taking the job, and the runner it starts receives the job from GitHub. After 10 idle minutes (`on-demand on --idle-minutes N`) the dock stops the runner again. A job therefore waits for the runner to start, typically 5 to 15 seconds. Switching on-demand mode leaves active runners running until they become idle. Before an idle stop, the dock takes the host job lock and checks twice for a worker. GitHub could still assign a job between that final check and shutdown; use always-on mode if an interrupted job is unacceptable. This mode relies on the part of GitHub's runner protocol that waits for work, which GitHub does not document; a GitHub change could break it, and `on-demand off` returns to the standard setup.
 
 ### 6. Desktop app
 
