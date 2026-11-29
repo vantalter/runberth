@@ -367,6 +367,7 @@ dependencies = [
  "cc",
  "libc",
  "pkg-config",
+ "runberth",
  "serde",
  "serde_json",
  "sha2",

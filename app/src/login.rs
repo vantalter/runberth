@@ -22,8 +22,27 @@ fn entry() -> std::path::PathBuf {
     config.join("autostart/runberth-app.desktop")
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(any(test, not(target_os = "macos")))]
 pub fn desktop_entry(executable: &str) -> String {
+    // Exec quoting is separate from desktop-entry string escaping. Escape
+    // the argument first, then encode the resulting value for the key file.
+    let mut argument = String::from("\"");
+    for character in executable.chars() {
+        match character {
+            '"' | '`' | '$' | '\\' => {
+                argument.push('\\');
+                argument.push(character);
+            }
+            '%' => argument.push_str("%%"),
+            _ => argument.push(character),
+        }
+    }
+    argument.push('"');
+    let executable = argument
+        .replace('\\', "\\\\")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
+        .replace('\t', "\\t");
     format!(
         "[Desktop Entry]\nType=Application\nName=Runberth\nComment=Runberth server status in the tray\nExec={executable}\nIcon=runberth-app\nTerminal=false\nX-GNOME-Autostart-enabled=true\n"
     )
@@ -55,12 +74,31 @@ pub fn toggle() -> i32 {
     state()
 }
 
-#[cfg(all(test, not(target_os = "macos")))]
+#[cfg(test)]
 mod tests {
     #[test]
     fn autostart_entry_runs_the_app() {
         let entry = super::desktop_entry("/usr/bin/runberth-app");
         assert!(entry.starts_with("[Desktop Entry]\n"));
-        assert!(entry.contains("\nExec=/usr/bin/runberth-app\n"));
+        assert!(entry.contains("\nExec=\"/usr/bin/runberth-app\"\n"));
+    }
+
+    #[test]
+    fn autostart_quotes_paths_and_escapes_exec_and_key_file_syntax() {
+        for (path, expected) in [
+            (
+                "/home/user/My Apps/runberth-app",
+                r#""/home/user/My Apps/runberth-app""#,
+            ),
+            ("/tmp/\"$`\\%f/app", r#""/tmp/\\"\\$\\`\\\\%%f/app""#),
+            ("/tmp/a\nHidden=true\t\r/app", r#""/tmp/a\nHidden=true\t\r/app""#),
+        ] {
+            let entry = super::desktop_entry(path);
+            assert_eq!(
+                entry.lines().find_map(|line| line.strip_prefix("Exec=")),
+                Some(expected)
+            );
+            assert!(!entry.lines().any(|line| line == "Hidden=true"));
+        }
     }
 }

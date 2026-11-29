@@ -25,8 +25,6 @@ fn asset(machine: &str) -> Result<&'static str, String> {
     }
 }
 const RELEASES: &str = "https://github.com/vantalter/runberth/releases/download";
-/// The repository whose manifests name this host, as in config/host.json.
-const RUNBERTH_REPOSITORY: &str = "vantalter/runberth";
 const DEFAULT_LABEL: &str = "runberth-ci";
 /// Set only by the desktop app for a management operation it has already
 /// started. Both attempts must use the same server even if settings change.
@@ -122,9 +120,9 @@ pub fn parse(args: &[&str]) -> Result<Options, String> {
             "--label" => {
                 install_only("--label")?;
                 let label = value()?;
-                plain(label, "-_.")
+                plain(label, "-_")
                     .then_some(())
-                    .ok_or("--label must be a plain runner label")?;
+                    .ok_or("--label must contain only ASCII letters, digits, hyphens, or underscores")?;
                 options.label = Some(label.to_owned());
             }
             "--swap" => {
@@ -390,7 +388,7 @@ fn host_config(options: &Options, config: &config::Config) -> Option<String> {
 /// installed config before it updates.
 fn host_json(owner: &str, label: &str) -> String {
     format!(
-        "{{\n  \"version\": 1,\n  \"owner\": \"{owner}\",\n  \"runberth\": \"{RUNBERTH_REPOSITORY}\",\n  \"runner_label\": \"{label}\"\n}}\n"
+        "{{\n  \"version\": 1,\n  \"owner\": \"{owner}\",\n  \"runberth\": \"{owner}/runberth\",\n  \"runner_label\": \"{label}\"\n}}\n"
     )
 }
 
@@ -643,6 +641,34 @@ mod tests {
         let repository =
             std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../config/host.json")).unwrap();
         assert_eq!(host_json("vantalter", "runberth-ci"), repository);
+    }
+
+    #[test]
+    fn generated_install_configs_are_accepted_by_the_server() {
+        for owner in ["someone-else", "vantalter"] {
+            for label in ["runberth-ci", "private_CI-2"] {
+                let options = parse(&["install", "--owner", owner, "--label", label]).unwrap();
+                let config = runberth::host::HostConfig::parse(&host_json(
+                    options.owner.as_deref().unwrap(),
+                    options.label.as_deref().unwrap(),
+                ))
+                .unwrap();
+                assert_eq!(config.owner, owner);
+                assert_eq!(config.runberth, format!("{owner}/runberth"));
+                assert_eq!(config.runner_label, label);
+            }
+        }
+    }
+
+    #[test]
+    fn installer_label_validation_matches_the_server() {
+        for label in ["ci.private", "", "a b", "ci/one", "café", "ci", "CI_2-prod"] {
+            assert_eq!(
+                parse(&["install", "--label", label]).is_ok(),
+                runberth::names::valid_label(label),
+                "{label:?}"
+            );
+        }
     }
 
     #[test]
