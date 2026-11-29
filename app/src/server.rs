@@ -150,7 +150,10 @@ pub fn ssh_args(server: &Server, socket_dir: Option<&Path>, remote: &[&str], ter
         args.push("-t".into());
     }
     args.push(format!("{}@{}", server.user, server.host.trim()));
-    args.extend(["sudo", "-n", RUNBERTH].map(str::to_owned));
+    if server.user != "root" {
+        args.extend(["sudo", "-n"].map(str::to_owned));
+    }
+    args.push(RUNBERTH.to_owned());
     args.extend(remote.iter().map(|argument| (*argument).to_owned()));
     args
 }
@@ -209,8 +212,14 @@ pub fn command(server: &Server, remote: &[&str], terminal: bool) -> Result<Comma
                 format!("Runberth is not installed on this computer ({RUNBERTH})")
             });
         }
-        let mut command = Command::new("sudo");
-        command.arg("-n").arg(RUNBERTH).args(remote);
+        let mut command = if unsafe { libc::geteuid() } == 0 {
+            Command::new(RUNBERTH)
+        } else {
+            let mut command = Command::new("sudo");
+            command.arg("-n").arg(RUNBERTH);
+            command
+        };
+        command.args(remote);
         return Ok(command);
     }
     let mut command = Command::new(ssh_program());
@@ -398,6 +407,24 @@ mod tests {
         assert!(!ssh_args(&agent, Some(Path::new("/c")), &[], false).contains(&"-i".to_owned()));
         let watch = ssh_args(&agent, Some(Path::new("/c")), &["status", "--watch", "5"], true).join(" ");
         assert!(watch.ends_with("-t ubuntu@192.0.2.1 sudo -n /opt/runberth/bin/runberth status --watch 5"));
+    }
+
+    #[test]
+    fn root_remote_commands_run_without_sudo() {
+        let server = Server {
+            host: "example.com".into(),
+            user: "root".into(),
+            port: 22,
+            key: None,
+        };
+        let args = ssh_args(&server, None, &["status", "--json"], false);
+        assert!(args.ends_with(&[
+            "root@example.com".into(),
+            RUNBERTH.into(),
+            "status".into(),
+            "--json".into()
+        ]));
+        assert!(!args.iter().any(|arg| arg == "sudo"));
     }
 
     #[test]

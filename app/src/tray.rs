@@ -300,9 +300,23 @@ pub unsafe extern "C" fn runberth_app_event(kind: *const c_char, value: *const c
             }
         }
         // Settings' Update Server…, as the menu's.
-        "update-server" => perform(Action::UpdateServer),
+        "update-server" => {
+            let target = settings_target(&value);
+            in_background(move || match target {
+                Ok(target) => install_in_app(&["update".to_owned()], Some(target)),
+                Err(error) => activity::record("install", "Server update cancelled", false, &error),
+            });
+        }
         "install-server" => match install_arguments(&value) {
-            Ok(args) => in_background(move || install_in_app(&args, None)),
+            Ok(args) => {
+                let target = serde_json::from_str::<serde_json::Value>(&value)
+                    .map_err(|_| "Unexpected install options".to_owned())
+                    .and_then(|choice| settings_target(choice["connection"].as_str().unwrap_or_default()));
+                in_background(move || match target {
+                    Ok(target) => install_in_app(&args, Some(target)),
+                    Err(error) => activity::record("install", "Server install cancelled", false, &error),
+                });
+            }
             Err(error) => native::settings_status(
                 &json!({"install": error, "install_ok": false, "install_done": true}).to_string(),
             ),
@@ -1219,6 +1233,25 @@ fn install_arguments(choice: &str) -> Result<Vec<String>, String> {
     Ok(args)
 }
 
+/// The Settings action must use the connection actually shown when clicked.
+fn settings_target(shown: &str) -> Result<config::Server, String> {
+    settings_target_at(&config::settings_path(), shown)
+}
+
+fn settings_target_at(path: &std::path::Path, shown: &str) -> Result<config::Server, String> {
+    let shown: serde_json::Value =
+        serde_json::from_str(shown).map_err(|_| "Settings did not provide a server connection".to_owned())?;
+    let current = config::load(path)?;
+    let fields = settings::fields(&current);
+    if ["host", "user", "port", "key"]
+        .iter()
+        .any(|field| shown[*field] != fields[*field])
+    {
+        return Err("Server settings changed; reopen Settings before installing or updating".into());
+    }
+    current.server().cloned().ok_or("No server set".into())
+}
+
 fn change_settings(form: &str) {
     let path = config::settings_path();
     let base = SETTINGS_BASE.lock().ok().and_then(|base| base.clone());
@@ -2002,6 +2035,19 @@ mod tests {
         let captured = menu_config(Some(&original), config.clone()).unwrap();
         config.server = Some(server("second"));
         assert_eq!(captured.server(), Some(&original));
+    }
+
+    #[test]
+    fn settings_install_rejects_an_external_server_change() {
+        let dir = std::env::temp_dir().join(format!("runberth-settings-target-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        std::fs::write(&path, r#"{"server":{"host":"first"}}"#).unwrap();
+        let shown = settings::fields(&config::load(&path).unwrap()).to_string();
+        assert_eq!(settings_target_at(&path, &shown).unwrap().host, "first");
+        std::fs::write(&path, r#"{"server":{"host":"second"}}"#).unwrap();
+        assert!(settings_target_at(&path, &shown).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

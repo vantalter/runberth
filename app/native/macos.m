@@ -2174,7 +2174,7 @@ static NSString *shellQuoted(NSString *path) {
     // Update Server… reinstalls this version, with no options to ask.
     if ([self serverHasRunberth]) {
         self.installButton.enabled = NO;
-        emit(@"update-server", @"");
+        emit(@"update-server", [self formJSON]);
         [activityWindow() showActivity:nil];
         return;
     }
@@ -2220,6 +2220,7 @@ static NSString *shellQuoted(NSString *path) {
                     NSDictionary *choice = @{
                         @"swap" : @(self.installSwap.selectedTag),
                         @"on_demand" : @(self.installOnDemand.state == NSControlStateValueOn),
+                        @"connection" : [self formJSON],
                     };
                     NSData *json = [NSJSONSerialization dataWithJSONObject:choice options:0 error:NULL];
                     self.installButton.enabled = NO;
