@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_int};
 use std::io::Write;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -61,6 +61,7 @@ static SPARKLE: AtomicBool = AtomicBool::new(false);
 static INSTALLED: AtomicI32 = AtomicI32::new(-1);
 /// The server's state as Settings' Server tab last heard it, sent again
 /// only when it changes.
+static SERVER_REQUEST: AtomicU64 = AtomicU64::new(0);
 static SERVER_STATE: Mutex<Option<serde_json::Value>> = Mutex::new(None);
 /// The exact server tested by the latest connection test.
 static TESTED_SERVER: Mutex<Option<(u64, config::Server)>> = Mutex::new(None);
@@ -902,15 +903,29 @@ fn bound_server_state(
     state
 }
 
+fn request_is_current(request: u64, latest: u64) -> bool {
+    request == latest
+}
+
+fn begin_server_request() -> u64 {
+    SERVER_REQUEST.fetch_add(1, Ordering::SeqCst) + 1
+}
+
 fn publish_server_state(
+    request: u64,
     server: Option<&config::Server>,
     result: Option<&Result<server::Status, server::Fault>>,
 ) {
     let state = bound_server_state(server, result);
     if let Ok(mut last) = SERVER_STATE.lock() {
+        if !request_is_current(request, SERVER_REQUEST.load(Ordering::SeqCst)) {
+            return;
+        }
         *last = Some(state.clone());
+        // Queue under the same lock so concurrent publishers cannot reorder
+        // the native updates after checking their sequence.
+        native::settings_status(&json!({"server_state": state}).to_string());
     }
-    native::settings_status(&json!({"server_state": state}).to_string());
 }
 
 /// The server's cleanup plan, read without changing anything, and the
@@ -1247,8 +1262,9 @@ fn test_connection() {
         if let Ok(mut tested) = TESTED_SERVER.lock() {
             *tested = Some((activity.id(), server.clone()));
         }
+        let request = begin_server_request();
         let result = server::check(&server);
-        publish_server_state(Some(&server), Some(&result));
+        publish_server_state(request, Some(&server), Some(&result));
         match result {
             Ok(status) => {
                 activity::clear_uncertain("install", &server.identity());
@@ -1536,6 +1552,7 @@ impl Poller {
             config::Config::parse("{}").expect("empty settings parse")
         });
         let server = config.server().cloned();
+        let request = begin_server_request();
         let result = server.as_ref().map(server::check);
         let installed = match &result {
             Some(Ok(_)) => 1,
@@ -1545,7 +1562,7 @@ impl Poller {
         if INSTALLED.swap(installed, Ordering::Relaxed) != installed {
             native::settings_status(&json!({"installed": installed}).to_string());
         }
-        publish_server_state(server.as_ref(), result.as_ref());
+        publish_server_state(request, server.as_ref(), result.as_ref());
         let removed = REMOVED.lock().is_ok_and(|mut removed| {
             // Answering again, as after a new install, or another server.
             if removed.as_ref() != server.as_ref() || matches!(result, Some(Ok(_))) {
@@ -1926,6 +1943,15 @@ mod tests {
         changed = first;
         changed.key = Some("another-key".into());
         assert!(!test_matches(7, Some(&test), Some(&changed)));
+    }
+
+    #[test]
+    fn earlier_poll_cannot_replace_a_later_manual_test() {
+        let poll = 1;
+        let manual_test = 2;
+        assert!(request_is_current(manual_test, manual_test));
+        assert!(!request_is_current(poll, manual_test));
+        assert!(!request_is_current(manual_test, 3));
     }
 
     #[test]

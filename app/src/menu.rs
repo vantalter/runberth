@@ -2,6 +2,9 @@
 //! the action behind each item's id.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+static NEXT_ID: AtomicU32 = AtomicU32::new(1);
 
 use serde_json::{Value, json};
 
@@ -71,13 +74,17 @@ pub struct View {
 #[derive(Default)]
 struct Builder {
     actions: HashMap<u32, Action>,
-    next: u32,
 }
 
 impl Builder {
     fn id(&mut self) -> u32 {
-        self.next += 1;
-        self.next
+        // Native menus update asynchronously. Never let an old click name a
+        // different action; stale IDs are absent from the current action map.
+        NEXT_ID
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| {
+                (id < i32::MAX as u32).then_some(id + 1)
+            })
+            .expect("menu IDs exhausted")
     }
     /// A line that says something rather than does something: drawn as
     /// readable text on macOS, not as a greyed-out command.
@@ -608,6 +615,17 @@ mod tests {
             .iter()
             .map(|item| item["label"].as_str().unwrap_or("---").to_owned())
             .collect()
+    }
+
+    #[test]
+    fn stale_menu_ids_cannot_resolve_to_new_actions() {
+        let mut old = Builder::default();
+        let item = old.item("Disconnect first", Action::Disconnect("o/first".into()));
+        let stale = item["id"].as_u64().unwrap() as u32;
+        let mut new = Builder::default();
+        new.item("Disconnect second", Action::Disconnect("o/second".into()));
+        assert!(!new.actions.contains_key(&stale));
+        assert_eq!(old.actions[&stale], Action::Disconnect("o/first".into()));
     }
 
     #[test]

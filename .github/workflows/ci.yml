@@ -64,6 +64,8 @@ jobs:
         run: cargo clippy -p runberth-app --locked --all-targets -- -D warnings
       - name: Test
         run: cargo test -p runberth-app --locked
+      - name: Settings construction and state transitions
+        run: sh app/tests/settings_macos.sh
       - name: App bundle
         run: |
           app/scripts/build-macos-app.sh

@@ -1346,14 +1346,14 @@ static NSScrollView *readingView(CGFloat height) {
     self.cleanupReason.font = [NSFont systemFontOfSize:12];
     self.cleanupReason.textColor = NSColor.secondaryLabelColor;
     self.cleanupReason.preferredMaxLayoutWidth = 300;
-    self.cleanupReason.hidden = YES;
     self.cleanupDivider = [[NSBox alloc] init];
     self.cleanupDivider.boxType = NSBoxSeparator;
-    self.cleanupDivider.hidden = YES;
     [lines addObject:self.cleanupDivider];
     [lines addObject:self.cleanupReason];
-    [self.cleanupDivider.widthAnchor constraintEqualToAnchor:self.cleanupReason.widthAnchor].active = YES;
     NSStackView *text = column(lines);
+    // Keep hidden explanation views attached before constraining them.
+    text.detachesHiddenViews = NO;
+    [self.cleanupDivider.widthAnchor constraintEqualToAnchor:self.cleanupReason.widthAnchor].active = YES;
     text.spacing = 5;
     [text setCustomSpacing:8 afterView:heading];
     // The bullets line up with the warning's text, past its icon.
@@ -1396,6 +1396,8 @@ static NSScrollView *readingView(CGFloat height) {
     button.icon = icon;
     button.heading = warning;
     button.enabled = YES;
+    self.cleanupReason.hidden = YES;
+    self.cleanupDivider.hidden = YES;
     return panel;
 }
 - (NSView *)github {
