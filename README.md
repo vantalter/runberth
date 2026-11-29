@@ -173,6 +173,8 @@ git fetch origin
 git tag v0.3.0-rc.1 origin/release-please--branches--main && git push origin v0.3.0-rc.1
 ```
 
+Release builds stamp the exact tag version (including `-rc.N`) into the binaries, macOS app, and Linux packages without changing the source branch. An RC app installs its matching RC server by default, and the final release is recognized as newer.
+
 It is published as a pre-release, which the `latest` downloads, `install.sh`, and the app's updates all skip, and `runberth update --version v0.3.0-rc.1` installs it on a server. Any tag pushed by hand runs the release workflow, if it matches the version in `Cargo.toml`. See [Releasing the macOS app](docs/desktop-app.md#releasing-the-macos-app) for its signing secrets.
 
 The desktop app is the workspace member `app/`; `cargo test -p runberth-app` tests it alone, and `cargo build -p runberth-app --no-default-features` builds the `runberth` command without the tray. See [Build from source](docs/desktop-app.md#build-from-source) for the macOS app bundle.

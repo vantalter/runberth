@@ -49,6 +49,7 @@ pub struct RepoView {
 
 #[derive(Clone)]
 pub struct View {
+    pub server_target: Option<crate::config::Server>,
     /// "user@host", or None until the settings name a server.
     pub server_name: Option<String>,
     pub server: Option<Result<Status, Fault>>,
@@ -582,6 +583,7 @@ mod tests {
 
     fn view(server: Option<Result<Status, Fault>>, runs: Vec<Run>) -> View {
         View {
+            server_target: None,
             server_name: Some("ubuntu@192.0.2.1".into()),
             server,
             repos: vec![RepoView {

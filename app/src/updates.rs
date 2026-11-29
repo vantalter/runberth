@@ -30,8 +30,27 @@ impl Status {
 
 /// Whether a server reporting `version` is older than this app.
 pub fn server_is_older(version: &str) -> bool {
-    let base = |version: &str| numeric(version.split_once('-').map_or(version, |(base, _)| base));
-    matches!((base(version), base(env!("CARGO_PKG_VERSION"))), (Some(server), Some(app)) if server < app)
+    version_is_older(version, env!("CARGO_PKG_VERSION"))
+}
+
+fn version_is_older(server: &str, app: &str) -> bool {
+    let parse = |version: &str| {
+        let (base, rc) = match version.split_once("-rc.") {
+            Some((base, rc)) => (base, Some(rc.parse::<u64>().ok()?)),
+            None => (version, None),
+        };
+        Some((numeric(base)?, rc))
+    };
+    let (Some((server, server_rc)), Some((app, app_rc))) = (parse(server), parse(app)) else {
+        return false;
+    };
+    server < app
+        || (server == app
+            && match (server_rc, app_rc) {
+                (Some(_), None) => true,
+                (Some(server), Some(app)) => server < app,
+                _ => false,
+            })
 }
 
 fn numeric(tag: &str) -> Option<[u64; 3]> {
@@ -50,7 +69,7 @@ pub fn parse_releases(body: &str, current: &str) -> Result<Status, String> {
     let list = releases.as_array().ok_or("Invalid release response")?;
     let mut best: Option<([u64; 3], String)> = None;
     for release in list {
-        if release["draft"] == true {
+        if release["draft"] == true || release["prerelease"] == true {
             continue;
         }
         let Some(tag) = release["tag_name"].as_str() else {
@@ -109,6 +128,15 @@ mod tests {
         assert!(!server_is_older(env!("CARGO_PKG_VERSION")));
         assert!(!server_is_older("99.0.0"));
         assert!(!server_is_older("unknown"));
+    }
+
+    #[test]
+    fn server_candidates_sort_before_the_final_version() {
+        assert!(version_is_older("1.2.3-rc.1", "1.2.3"));
+        assert!(version_is_older("1.2.3-rc.2", "1.2.3-rc.10"));
+        assert!(!version_is_older("1.2.3", "1.2.3-rc.10"));
+        assert!(!version_is_older("1.2.3-rc.10", "1.2.3-rc.2"));
+        assert!(!version_is_older("1.2.3-rc.1", "1.2.3-rc.1"));
     }
 
     #[test]

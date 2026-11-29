@@ -22,9 +22,9 @@ use serde_json::json;
 enum Wake {
     Refresh,
     SyncFinished {
+        server: Box<config::Server>,
         repo: String,
         sha: String,
-        ok: bool,
     },
     /// The menu is opening: refresh unless the last refresh is recent.
     MenuOpened,
@@ -52,7 +52,40 @@ fn report_problem() {
 }
 
 /// The action behind each item of the menu on screen.
-static ACTIONS: Mutex<Option<HashMap<u32, Action>>> = Mutex::new(None);
+static ACTIONS: Mutex<Option<MenuActions>> = Mutex::new(None);
+struct MenuActions {
+    server: Option<config::Server>,
+    actions: HashMap<u32, Action>,
+}
+
+fn menu_config(expected: Option<&config::Server>, current: config::Config) -> Result<config::Config, String> {
+    if expected.is_none() || expected != current.server() {
+        return Err("Server settings changed; refresh the menu before trying again".into());
+    }
+    Ok(current)
+}
+
+fn perform_menu(action: Action, server: Option<config::Server>) {
+    let remote = matches!(
+        action,
+        Action::Connect(_) | Action::Disconnect(_) | Action::Logs(_) | Action::UpdateServer
+    );
+    let config = if remote {
+        match config::load(&config::settings_path()).and_then(|current| menu_config(server.as_ref(), current))
+        {
+            Ok(config) => Some(config),
+            Err(error) => {
+                activity::record("menu", "Server action cancelled", false, &error);
+                wake(Wake::Refresh);
+                return;
+            }
+        }
+    } else {
+        None
+    };
+    perform_on(action, config);
+}
+
 static WAKE: OnceLock<Mutex<Sender<Wake>>> = OnceLock::new();
 static LOGIN: AtomicI32 = AtomicI32::new(-1);
 static SPARKLE: AtomicBool = AtomicBool::new(false);
@@ -157,6 +190,10 @@ fn open_settings_file() {
 }
 
 fn perform(action: Action) {
+    perform_on(action, None);
+}
+
+fn perform_on(action: Action, config: Option<config::Config>) {
     match action {
         Action::Open(url) => open(&url),
         Action::Refresh => wake(Wake::Refresh),
@@ -167,13 +204,15 @@ fn perform(action: Action) {
         }
         Action::CheckUpdates if SPARKLE.load(Ordering::Relaxed) => unsafe { native::native_check_updates() },
         Action::CheckUpdates => wake(Wake::CheckUpdates),
-        Action::Connect(repo) => start_operation("connect", repo),
-        Action::Logs(repo) => show_logs(repo),
-        Action::UpdateServer => in_background(|| install_in_app(&["update".to_owned()])),
+        Action::Connect(repo) => start_operation("connect", repo, config),
+        Action::Logs(repo) => show_logs(repo, config),
+        Action::UpdateServer => in_background(move || {
+            install_in_app(&["update".to_owned()], config.and_then(|c| c.server().cloned()))
+        }),
         Action::Report => report_problem(),
         Action::ShowOutput(id) => show_output(id),
         Action::ShowActivity => native::show_activity(0),
-        Action::Disconnect(repo) => start_operation("disconnect", repo),
+        Action::Disconnect(repo) => start_operation("disconnect", repo, config),
         // Quitting mid-install or mid-cleanup could leave the server half
         // done, so macOS asks first; Linux has no dialog to ask with.
         Action::Quit if cfg!(target_os = "macos") && activity::any_running() => {
@@ -219,12 +258,13 @@ pub unsafe extern "C" fn runberth_app_event(kind: *const c_char, value: *const c
             }
         }
         "click" => {
-            let action = value
-                .parse()
-                .ok()
-                .and_then(|id: u32| ACTIONS.lock().ok()?.as_ref()?.get(&id).cloned());
-            if let Some(action) = action {
-                perform(action);
+            let action = value.parse().ok().and_then(|id: u32| {
+                let actions = ACTIONS.lock().ok()?;
+                let actions = actions.as_ref()?;
+                Some((actions.actions.get(&id)?.clone(), actions.server.clone()))
+            });
+            if let Some((action, server)) = action {
+                perform_menu(action, server);
             }
         }
         "menu-opened" => wake(Wake::MenuOpened),
@@ -262,7 +302,7 @@ pub unsafe extern "C" fn runberth_app_event(kind: *const c_char, value: *const c
         // Settings' Update Server…, as the menu's.
         "update-server" => perform(Action::UpdateServer),
         "install-server" => match install_arguments(&value) {
-            Ok(args) => in_background(move || install_in_app(&args)),
+            Ok(args) => in_background(move || install_in_app(&args, None)),
             Err(error) => native::settings_status(
                 &json!({"install": error, "install_ok": false, "install_done": true}).to_string(),
             ),
@@ -418,14 +458,14 @@ fn activity_lines() -> Vec<serde_json::Value> {
 
 /// Connects or disconnects a repository in the background, as `runberth
 /// connect` and `disconnect` do, as an activity with the server's steps.
-fn start_operation(command: &'static str, repo: String) {
+fn start_operation(command: &'static str, repo: String, config: Option<config::Config>) {
     let name = runs::short(&repo).to_owned();
     let (verb, title) = if command == "connect" {
         ("Connecting", format!("Connecting {name}"))
     } else {
         ("Disconnecting", format!("Disconnecting {name}"))
     };
-    let config = match config::load(&config::settings_path()) {
+    let config = match config.map_or_else(|| config::load(&config::settings_path()), Ok) {
         Ok(config) => config,
         Err(error) => {
             activity::record("config", &title, false, &error);
@@ -493,7 +533,7 @@ fn start_operation(command: &'static str, repo: String) {
 }
 
 /// Whether a repository's manifest changed since the server applied it, and
-/// no sync was tried for this version yet.
+/// no sync is already in flight for this version.
 fn needs_sync(applied: &str, current: &str, tried: Option<&String>) -> bool {
     applied != current && tried.is_none_or(|tried| tried != current)
 }
@@ -546,13 +586,19 @@ fn start_sync(repo: String, sha: String, config: config::Config) -> bool {
         } else {
             activity.finish(ok, &format!("{title}: {first}"));
         }
-        wake(Wake::SyncFinished { repo, sha, ok });
+        if let Some(server) = config.server() {
+            wake(Wake::SyncFinished {
+                server: Box::new(server.clone()),
+                repo,
+                sha,
+            });
+        }
     });
     true
 }
 
-fn finish_sync_attempt(synced: &mut HashMap<String, String>, repo: &str, sha: &str, ok: bool) {
-    if !ok && synced.get(repo).is_some_and(|recorded| recorded == sha) {
+fn finish_sync_attempt(synced: &mut HashMap<String, String>, repo: &str, sha: &str) {
+    if synced.get(repo).is_some_and(|recorded| recorded == sha) {
         synced.remove(repo);
     }
 }
@@ -691,11 +737,6 @@ fn stream_with_config(
 
 /// Runs `runberth REMOTE...` on the server in the settings and returns its
 /// output. With `token`, the app's GitHub token is passed on stdin.
-fn run_on_server(remote: &[&str], token: bool) -> Result<Vec<u8>, String> {
-    let config = config::load(&config::settings_path())?;
-    run_with_config(&config, remote, token)
-}
-
 fn run_with_config(config: &config::Config, remote: &[&str], token: bool) -> Result<Vec<u8>, String> {
     let server = config.server().ok_or("No server set")?;
     let token = if token { Some(token::read(config)?) } else { None };
@@ -732,16 +773,19 @@ const LOG_LINES: &str = "300";
 
 /// Saves a repository's latest lock notes and runner journal to a file in the
 /// cache folder and opens it in the text editor.
-fn show_logs(repo: String) {
+fn show_logs(repo: String, config: Option<config::Config>) {
     in_background(move || {
         let path = config::cache_dir()
             .join("logs")
             .join(format!("{}.log", repo.replace('/', "-")));
-        let saved = run_on_server(&["logs", &repo, "--lines", LOG_LINES], false).and_then(|output| {
-            std::fs::create_dir_all(path.parent().expect("a logs folder"))
-                .and_then(|()| std::fs::write(&path, output))
-                .map_err(|error| format!("Cannot save the logs: {error}"))
-        });
+        let saved = config
+            .map_or_else(|| config::load(&config::settings_path()), Ok)
+            .and_then(|config| run_with_config(&config, &["logs", &repo, "--lines", LOG_LINES], false))
+            .and_then(|output| {
+                std::fs::create_dir_all(path.parent().expect("a logs folder"))
+                    .and_then(|()| std::fs::write(&path, output))
+                    .map_err(|error| format!("Cannot save the logs: {error}"))
+            });
         match saved {
             Ok(()) if cfg!(target_os = "macos") => {
                 // -t opens the text editor rather than the app for .log files.
@@ -802,7 +846,6 @@ fn show_settings() {
     let window = json!({
         "fields": fields,
         "login": LOGIN.load(Ordering::Relaxed),
-        "token_stored": token::is_stored(),
         "sparkle": SPARKLE.load(Ordering::Relaxed),
         "version": env!("CARGO_PKG_VERSION"),
         "path": path.display().to_string(),
@@ -811,6 +854,7 @@ fn show_settings() {
         "server_state": SERVER_STATE.lock().ok().and_then(|state| state.clone()),
         "activities": activity_lines(),
     });
+    // Native Settings requests token-check asynchronously after showing the window.
     native::show_settings(&window.to_string());
 }
 
@@ -1023,14 +1067,19 @@ fn cleanup_server(activity: activity::Handle, config: &config::Config, plan: &st
 /// Runs `runberth install` without a terminal, as an activity with its
 /// steps. When sudo on the server asks for a password, which needs a
 /// terminal, it hands the install to Terminal and observes its exit status.
-fn install_in_app(args: &[String]) {
+fn install_in_app(args: &[String], target: Option<config::Server>) {
     let change = Change::of(args);
     // One key for both: an install and an update never run at once.
     let Some(activity) = activity::begin("install", change.title()) else {
         return;
     };
-    let target = config::load(&config::settings_path())
-        .and_then(|config| config.server().cloned().ok_or("No server set".to_owned()));
+    let target = target.map_or_else(
+        || {
+            config::load(&config::settings_path())
+                .and_then(|config| config.server().cloned().ok_or("No server set".to_owned()))
+        },
+        Ok,
+    );
     let target = match target {
         Ok(target) => target,
         Err(error) => return finish_install(activity, change, Err(error), None),
@@ -1451,7 +1500,10 @@ fn publish(view: &View) {
     activities_to_settings();
     let (menu, actions) = menu::build(view);
     if let Ok(mut current) = ACTIONS.lock() {
-        *current = Some(actions);
+        *current = Some(MenuActions {
+            server: view.server_target.clone(),
+            actions,
+        });
     }
     let menu = menu.to_string();
     // RUNBERTH_APP_TRACE=1 prints each menu, for troubleshooting.
@@ -1478,8 +1530,9 @@ struct Poller {
     rejection_announced: bool,
     /// When the repositories' manifests were last compared with the server's.
     manifests_checked: Option<Instant>,
-    /// The manifest SHA a sync was started for, per repository, so a sync
-    /// that fails is not repeated until the file changes again.
+    sync_server: Option<config::Server>,
+    /// In-flight manifests for sync_server; completed work is confirmed by
+    /// the server's next reported manifest SHA, never a permanent local cache.
     synced: HashMap<String, String>,
 }
 
@@ -1494,6 +1547,20 @@ fn rejected_line() -> String {
 }
 
 impl Poller {
+    fn select_sync_server(&mut self, server: Option<&config::Server>) {
+        if self.sync_server.as_ref() != server {
+            self.sync_server = server.cloned();
+            self.synced.clear();
+            self.manifests_checked = None;
+        }
+    }
+
+    fn sync_finished(&mut self, server: &config::Server, repo: &str, sha: &str) {
+        if self.sync_server.as_ref() == Some(server) {
+            finish_sync_attempt(&mut self.synced, repo, sha);
+        }
+    }
+
     /// Syncs each connected repository whose .github/runberth.json changed
     /// since the server applied it, as when packages were added to it.
     fn sync_changed_manifests(
@@ -1552,6 +1619,7 @@ impl Poller {
             config::Config::parse("{}").expect("empty settings parse")
         });
         let server = config.server().cloned();
+        self.select_sync_server(server.as_ref());
         let request = begin_server_request();
         let result = server.as_ref().map(server::check);
         let installed = match &result {
@@ -1664,6 +1732,7 @@ impl Poller {
             self.check_updates = false;
         }
         View {
+            server_target: server.clone(),
             server_name: server.as_ref().map(config::Server::label),
             server: result,
             repos,
@@ -1693,6 +1762,7 @@ fn poll(receiver: Receiver<Wake>) {
         candidates: None,
         rejection_announced: false,
         manifests_checked: None,
+        sync_server: None,
         synced: HashMap::new(),
     };
     loop {
@@ -1732,8 +1802,8 @@ fn poll(receiver: Receiver<Wake>) {
                     activities_to_settings();
                 }
                 Ok(Wake::Refresh) | Err(RecvTimeoutError::Timeout) => break,
-                Ok(Wake::SyncFinished { repo, sha, ok }) => {
-                    finish_sync_attempt(&mut poller.synced, &repo, &sha, ok);
+                Ok(Wake::SyncFinished { server, repo, sha }) => {
+                    poller.sync_finished(&server, &repo, &sha);
                     break;
                 }
                 Ok(Wake::MenuOpened) if refreshed.elapsed() >= RECENT => break,
@@ -1896,6 +1966,7 @@ mod tests {
             candidates: None,
             rejection_announced: false,
             manifests_checked: None,
+            sync_server: None,
             synced: HashMap::new(),
         }
     }
@@ -1907,6 +1978,50 @@ mod tests {
             .server()
             .unwrap()
             .clone()
+    }
+
+    #[test]
+    fn menu_actions_require_the_displayed_connection() {
+        let original = server("first");
+        let mut config = config::Config::parse("{}").unwrap();
+        config.server = Some(original.clone());
+        assert!(menu_config(Some(&original), config.clone()).is_ok());
+        assert!(menu_config(None, config.clone()).is_err());
+        for change in 0..4 {
+            let mut other = config.clone();
+            let target = other.server.as_mut().unwrap();
+            match change {
+                0 => target.host = "second".into(),
+                1 => target.port = 2222,
+                2 => target.user = "different".into(),
+                _ => target.key = Some("/another/key".into()),
+            }
+            assert!(menu_config(Some(&original), other).is_err());
+        }
+        // The validated snapshot stays pinned even if settings change later.
+        let captured = menu_config(Some(&original), config.clone()).unwrap();
+        config.server = Some(server("second"));
+        assert_eq!(captured.server(), Some(&original));
+    }
+
+    #[test]
+    fn switching_servers_resets_sync_and_ignores_old_completions() {
+        let mut poller = poller();
+        let first = server("first");
+        let second = server("second");
+        poller.select_sync_server(Some(&first));
+        poller.synced.insert("o/repo".into(), "new".into());
+        poller.manifests_checked = Some(Instant::now());
+        poller.select_sync_server(Some(&second));
+        assert!(poller.manifests_checked.is_none());
+        assert!(needs_sync("old", "new", poller.synced.get("o/repo")));
+        poller.synced.insert("o/repo".into(), "new".into());
+        poller.sync_finished(&first, "o/repo", "new");
+        assert!(poller.synced.contains_key("o/repo"));
+        poller.sync_finished(&second, "o/repo", "new");
+        assert!(poller.synced.is_empty());
+        assert!(needs_sync("old", "new", poller.synced.get("o/repo")));
+        assert!(!needs_sync("new", "new", poller.synced.get("o/repo")));
     }
 
     #[test]
@@ -2108,13 +2223,13 @@ mod install_tests {
         assert!(needs_sync("a", "b", None));
         let mut synced = HashMap::from([("o/repo".to_owned(), "b".to_owned())]);
         assert!(!needs_sync("a", "b", synced.get("o/repo")));
-        finish_sync_attempt(&mut synced, "o/repo", "b", false);
+        finish_sync_attempt(&mut synced, "o/repo", "b");
         assert!(needs_sync("a", "b", synced.get("o/repo")));
         synced.insert("o/repo".into(), "c".into());
-        finish_sync_attempt(&mut synced, "o/repo", "b", false);
+        finish_sync_attempt(&mut synced, "o/repo", "b");
         assert_eq!(synced.get("o/repo").map(String::as_str), Some("c"));
-        finish_sync_attempt(&mut synced, "o/repo", "c", true);
-        assert!(!needs_sync("a", "c", synced.get("o/repo")));
+        finish_sync_attempt(&mut synced, "o/repo", "c");
+        assert!(needs_sync("a", "c", synced.get("o/repo")));
     }
 
     #[test]
