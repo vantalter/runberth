@@ -187,16 +187,15 @@ static NSTabViewItem *pane(NSString *title, NSImage *image, NSView *content) {
     NSView *view = [[NSView alloc] init];
     content.translatesAutoresizingMaskIntoConstraints = NO;
     [view addSubview:content];
+    // Centred at the top: every tab shares the window's size, which the
+    // largest sets, so a smaller one leaves space below, never stretched.
     [NSLayoutConstraint activateConstraints:@[
         [content.topAnchor constraintEqualToAnchor:view.topAnchor constant:20],
         [content.leadingAnchor constraintGreaterThanOrEqualToAnchor:view.leadingAnchor constant:30],
         [content.centerXAnchor constraintEqualToAnchor:view.centerXAnchor],
-        [content.bottomAnchor constraintEqualToAnchor:view.bottomAnchor constant:-20],
-        [view.widthAnchor constraintEqualToConstant:[title isEqualToString:@"Server"] ? 780 : 540],
+        [content.bottomAnchor constraintLessThanOrEqualToAnchor:view.bottomAnchor constant:-20],
     ]];
     controller.view = view;
-    [view layoutSubtreeIfNeeded];
-    controller.preferredContentSize = view.fittingSize;
     NSTabViewItem *item = [NSTabViewItem tabViewItemWithViewController:controller];
     item.image = image;
     return item;
@@ -1216,6 +1215,8 @@ static NSScrollView *readingView(CGFloat height) {
 @property NSBox *connectionPanel;
 @property NSButton *testButton, *detailsButton;
 @property NSBox *cleanupDivider;
+/* The divider and the reason, shown together when cleanup is unavailable. */
+@property NSStackView *cleanupWhy;
 @property NSImageView *statusIcon;
 @property NSButton *statusAction;
 /* A settings error, such as a host that is not one, until an edit fixes
@@ -1263,9 +1264,16 @@ static NSScrollView *readingView(CGFloat height) {
     self.connectionDetails.hidden = YES;
     self.detailsButton = [NSButton checkboxWithTitle:@"Show Details" target:self action:@selector(toggleConnectionDetails:)];
     self.detailsButton.buttonType = NSButtonTypeOnOff;
-    self.detailsButton.image = symbol(@"chevron.right", nil);
     self.detailsButton.imagePosition = NSImageLeading;
     self.detailsButton.bordered = NO;
+    // The two chevrons differ in height by a point: one height fits both,
+    // so opening and closing the details never shifts the window.
+    CGFloat chevronHeight = 0;
+    for (NSString *name in @[ @"chevron.down", @"chevron.right" ]) {
+        self.detailsButton.image = symbol(name, nil);
+        chevronHeight = MAX(chevronHeight, ceil(self.detailsButton.fittingSize.height));
+    }
+    [self.detailsButton.heightAnchor constraintEqualToConstant:chevronHeight].active = YES;
     self.statusAction = [NSButton buttonWithTitle:@"Show Activity…" target:self action:@selector(openActivity:)];
     self.statusAction.bordered = NO;
     self.statusAction.contentTintColor = NSColor.linkColor;
@@ -1348,12 +1356,17 @@ static NSScrollView *readingView(CGFloat height) {
     self.cleanupReason.preferredMaxLayoutWidth = 300;
     self.cleanupDivider = [[NSBox alloc] init];
     self.cleanupDivider.boxType = NSBoxSeparator;
-    [lines addObject:self.cleanupDivider];
-    [lines addObject:self.cleanupReason];
+    // The line and the reason as one group with fixed widths, hidden as a
+    // whole: hidden, it takes no room, and shown, neither collapses.
+    NSStackView *why = column(@[ self.cleanupDivider, self.cleanupReason ]);
+    why.spacing = 8;
+    [NSLayoutConstraint activateConstraints:@[
+        [self.cleanupReason.widthAnchor constraintEqualToConstant:300],
+        [self.cleanupDivider.widthAnchor constraintEqualToConstant:300],
+    ]];
+    self.cleanupWhy = why;
+    [lines addObject:why];
     NSStackView *text = column(lines);
-    // Keep hidden explanation views attached before constraining them.
-    text.detachesHiddenViews = NO;
-    [self.cleanupDivider.widthAnchor constraintEqualToAnchor:self.cleanupReason.widthAnchor].active = YES;
     text.spacing = 5;
     [text setCustomSpacing:8 afterView:heading];
     // The bullets line up with the warning's text, past its icon.
@@ -1396,8 +1409,7 @@ static NSScrollView *readingView(CGFloat height) {
     button.icon = icon;
     button.heading = warning;
     button.enabled = YES;
-    self.cleanupReason.hidden = YES;
-    self.cleanupDivider.hidden = YES;
+    self.cleanupWhy.hidden = YES;
     return panel;
 }
 - (NSView *)github {
@@ -1742,13 +1754,39 @@ static NSString *const CommandLinePath = @"/usr/local/bin/runberth";
     sender.image = symbol(self.connectionDetails.hidden ? @"chevron.right" : @"chevron.down", nil);
     [self resizeServerPane];
 }
+/* One size for every tab, the largest tab's, so switching tabs never
+ * resizes the window; called again when the Server tab's content changes
+ * height, as its error details open or close. */
 - (void)resizeServerPane {
     NSTabViewController *tabs = (NSTabViewController *)self.window.contentViewController;
-    if (![tabs isKindOfClass:NSTabViewController.class] || tabs.selectedTabViewItemIndex != 0)
+    if (![tabs isKindOfClass:NSTabViewController.class])
         return;
-    NSViewController *pane = tabs.tabViewItems.firstObject.viewController;
-    [pane.view layoutSubtreeIfNeeded];
-    pane.preferredContentSize = pane.view.fittingSize;
+    NSSize size = NSZeroSize;
+    for (NSTabViewItem *item in tabs.tabViewItems) {
+        // Measured from each tab's content, as its view keeps the size it
+        // was last given.
+        NSView *content = item.viewController.view.subviews.firstObject;
+        [content layoutSubtreeIfNeeded];
+        NSSize fitting = content.fittingSize;
+        // In steps of 4 points: a tab's text measures a point taller once
+        // it has been on screen, which must not move the window.
+        size.width = MAX(size.width, ceil(fitting.width) + 60);
+        size.height = MAX(size.height, ceil(fitting.height / 4) * 4 + 40);
+    }
+    for (NSTabViewItem *item in tabs.tabViewItems)
+        item.viewController.preferredContentSize = size;
+    if (!self.window)
+        return;
+    // The window's content takes that size, keeping its top edge.
+    NSRect frame = self.window.frame;
+    NSRect content = [self.window contentRectForFrameRect:frame];
+    if (fabs(NSWidth(content) - size.width) < 0.5 && fabs(NSHeight(content) - size.height) < 0.5)
+        return;
+    content.size = size;
+    NSRect fitted = [self.window frameRectForContentRect:content];
+    fitted.origin.y = NSMaxY(frame) - NSHeight(fitted);
+    fitted.origin.x = NSMinX(frame);
+    [self.window setFrame:fitted display:YES animate:NO];
 }
 /* Render the explicit result for these connection fields. A settings error
  * or active operation takes precedence; test outcomes stay in Activity. */
@@ -1820,7 +1858,7 @@ static NSString *const CommandLinePath = @"/usr/local/bin/runberth";
     self.cleanupButton.enabled = reason == nil;
     self.cleanupReason.stringValue = reason ?: @"";
     self.cleanupReason.hidden = reason == nil;
-    self.cleanupDivider.hidden = reason == nil;
+    self.cleanupWhy.hidden = reason == nil;
     BOOL busy = running != nil || changeRunning();
     self.testButton.enabled = !busy && self.host.stringValue.length > 0;
     self.installButton.enabled = self.installButton.enabled && !busy;
@@ -1972,6 +2010,7 @@ static NSString *shellQuoted(NSString *path) {
     [tabs addTabViewItem:pane(@"Support", symbol(@"heart", @"Support"), [self support])];
     self.window = [NSWindow windowWithContentViewController:tabs];
     self.window.styleMask = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable;
+    [self resizeServerPane];
     self.window.releasedWhenClosed = NO;
     self.window.delegate = self;
     // Tab follows the reading order, as controls appear and hide.
@@ -2009,6 +2048,11 @@ static NSString *shellQuoted(NSString *path) {
     [self.window makeKeyAndOrderFront:nil];
     // Since macOS 14 an app cannot always activate itself; show the window anyway.
     [self.window orderFrontRegardless];
+    // Text lays out to its final height only once the window shows: measure
+    // again then, so the shared size does not move by a point later.
+    dispatch_async(dispatch_get_main_queue(), ^{
+      [self resizeServerPane];
+    });
     // No field is selected on opening, so a glance cannot overwrite the
     // host; Tab moves to it.
     [self.window makeFirstResponder:nil];
