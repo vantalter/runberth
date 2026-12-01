@@ -35,7 +35,9 @@ pub struct Runner {
     pub repo: String,
     pub service: String,
     /// The server found a registered runner, installed unit, and job hooks.
-    #[serde(default)]
+    /// Servers older than this field never say, and their runners were
+    /// complete when they reported them: ready unless told otherwise.
+    #[serde(default = "ready_unless_told")]
     pub ready: bool,
     #[serde(default)]
     pub waiting: bool,
@@ -192,6 +194,10 @@ pub fn options(server: &Server, socket_dir: Option<&Path>) -> Vec<String> {
     args
 }
 
+fn ready_unless_told() -> bool {
+    true
+}
+
 /// ssh, or the stand-in that tests/tray_linux.py sets in RUNBERTH_APP_SSH.
 pub fn ssh_program() -> std::ffi::OsString {
     std::env::var_os("RUNBERTH_APP_SSH").unwrap_or_else(|| "/usr/bin/ssh".into())
@@ -254,8 +260,14 @@ impl Fault {
 
 /// The server's status, or why it could not be read.
 pub fn check(server: &Server) -> Result<Status, Fault> {
+    // A local server without Runberth's binary: not installed on Linux, and
+    // on macOS no server at all, as Runberth runs on Linux.
     let output = command(server, &["status", "--json"], false)
-        .map_err(Fault::Unavailable)?
+        .map_err(|error| match (server.is_local(), cfg!(target_os = "macos")) {
+            (true, true) => Fault::Unreachable(error),
+            (true, false) => Fault::NotInstalled,
+            (false, _) => Fault::Unavailable(error),
+        })?
         .stdin(Stdio::null())
         .output()
         .map_err(|error| Fault::Unreachable(format!("Cannot run ssh: {error}")))?;
@@ -338,6 +350,17 @@ mod tests {
     use super::*;
 
     const SAMPLE: &str = r#"{"format":1,"version":"0.2.0","memory":{"total_mib":951,"available_mib":615,"swap_total_mib":3071,"swap_used_mib":100},"load":["0.10","0.20","0.30"],"disk_free_gib":35,"mode":"on-demand","dock":"active","lock":[{"runner_id":"vantalter-portfolio","repo":"vantalter/portfolio","seconds":90}],"runners":[{"repo":"vantalter/portfolio","service":"active","waiting":false},{"repo":"vantalter/site","service":"inactive","waiting":true}]}"#;
+
+    #[test]
+    fn runners_from_servers_that_do_not_say_are_ready() {
+        // SAMPLE is an older server's status, without "ready".
+        assert!(!SAMPLE.contains("ready"));
+        let old = Status::parse(SAMPLE).unwrap();
+        assert!(old.runners.unwrap().iter().all(|runner| runner.ready));
+        let new = Status::parse(&SAMPLE.replace(r#""waiting":false}"#, r#""waiting":false,"ready":false}"#))
+            .unwrap();
+        assert!(!new.runners.unwrap()[0].ready);
+    }
 
     #[test]
     fn status_parses_and_names_the_lock_holder() {

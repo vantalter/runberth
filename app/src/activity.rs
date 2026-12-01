@@ -368,6 +368,12 @@ impl Handle {
     /// remains as a fallback if the separate retry guard could not be saved.
     pub fn finish_unverified(self, result: &str) {
         if let Ok(mut activities) = ACTIVITIES.lock() {
+            // Once the guard is saved it reports this change; the journal
+            // would also say at the next launch that the app quit partway,
+            // which it did not.
+            if uncertain_path().exists() {
+                forget_change(&activities, self.0);
+            }
             activities.finish(self.0, false, result, now());
         }
         changed();
@@ -419,7 +425,22 @@ fn uncertain_path() -> std::path::PathBuf {
 
 static UNCERTAIN_IN_MEMORY: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
+/// The server the settings name now, as the guard records servers.
+fn current_identity() -> Option<String> {
+    crate::config::load(&crate::config::settings_path())
+        .ok()?
+        .server()
+        .map(crate::config::Server::identity)
+}
+
+/// Why changes wait: an earlier change on the server the settings name now,
+/// or on an unknown one, ended without its result being verified. A record
+/// for another server blocks nothing here: changes go to this one.
 fn uncertain_change() -> Option<String> {
+    // Unit tests never read the real app's state.
+    if cfg!(test) {
+        return None;
+    }
     let saved = UNCERTAIN_IN_MEMORY
         .lock()
         .ok()
@@ -427,7 +448,10 @@ fn uncertain_change() -> Option<String> {
         .or_else(|| std::fs::read_to_string(uncertain_path()).ok())?;
     let mut lines = saved.splitn(3, '\n');
     let kind = lines.next()?;
-    let _identity = lines.next()?;
+    let identity = lines.next()?;
+    if !identity.is_empty() && current_identity().as_deref() != Some(identity) {
+        return None;
+    }
     let target = lines.next().unwrap_or("the server");
     let recovery = if kind == "cleanup" {
         "review a fresh cleanup plan before trying again"
@@ -441,6 +465,8 @@ fn uncertain_change() -> Option<String> {
     ))
 }
 
+/// The kind of the record for this server, or for an unknown one, which a
+/// test of the server in the settings may verify.
 pub fn uncertain_kind(identity: &str) -> Option<String> {
     let saved = UNCERTAIN_IN_MEMORY
         .lock()
@@ -449,7 +475,8 @@ pub fn uncertain_kind(identity: &str) -> Option<String> {
         .or_else(|| std::fs::read_to_string(uncertain_path()).ok())?;
     let mut lines = saved.splitn(3, '\n');
     let kind = lines.next()?;
-    (lines.next()? == identity).then(|| kind.to_owned())
+    let recorded = lines.next()?;
+    (recorded == identity || recorded.is_empty()).then(|| kind.to_owned())
 }
 
 pub fn mark_uncertain(kind: &str, identity: &str, label: &str) {
@@ -483,7 +510,8 @@ pub fn clear_uncertain(kind: &str, identity: &str) {
         .ok()
         .and_then(|value| value.clone())
         .or_else(|| std::fs::read_to_string(uncertain_path()).ok());
-    if current.as_deref().and_then(|value| value.split('\n').nth(1)) == Some(identity)
+    let recorded = current.as_deref().and_then(|value| value.split('\n').nth(1));
+    if (recorded == Some(identity) || recorded == Some(""))
         && current
             .as_deref()
             .is_some_and(|value| value.starts_with(&format!("{kind}\n")))

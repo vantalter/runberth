@@ -92,6 +92,8 @@ pub fn install_host(config_path: &Path) -> Result<()> {
     }
     std::os::unix::fs::chown(lock, Some(0), Some(group)).context(lock.display())?;
     fs::set_permissions(lock, fs::Permissions::from_mode(0o660)).context(lock.display())?;
+    // Recreated as just made on every boot, as /var/lock does not survive one.
+    write_atomic(Path::new(paths::LOCK_TMPFILES), lock_tmpfiles().as_bytes(), 0o644)?;
 
     // What every runner needs, whatever the repositories ask for: kept
     // until cleanup. Already installed, as on an update, they cost nothing.
@@ -114,8 +116,31 @@ pub fn install_host(config_path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// systemd-tmpfiles lines for the lock folder and file, with the owner,
+/// group, and modes install-host gives them.
+pub fn lock_tmpfiles() -> String {
+    format!(
+        "# Runberth's job lock: /var/lock does not survive a reboot.\n\
+         d {dir} 0750 root {group} -\n\
+         f {file} 0660 root {group} -\n",
+        dir = paths::LOCK_DIR,
+        file = paths::LOCK_FILE,
+        group = paths::RUNNER_GROUP
+    )
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_job_lock_comes_back_after_a_reboot() {
+        assert_eq!(
+            super::lock_tmpfiles(),
+            "# Runberth's job lock: /var/lock does not survive a reboot.\n\
+             d /var/lock/runberth 0750 root runberth-runners -\n\
+             f /var/lock/runberth/host.lock 0660 root runberth-runners -\n"
+        );
+    }
+
     use super::*;
 
     #[test]

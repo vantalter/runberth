@@ -506,7 +506,12 @@ pub fn lock_idle_job(path: &Path, services_exist: bool) -> Result<Option<File>> 
         }
         Ok(Some(lock))
     } else if services_exist {
-        bail!("Job lock is missing while runner services exist; inspect jobs before cleanup");
+        // As after a reboot of a server installed before the lock was
+        // recreated at boot: `runberth update` restores it.
+        bail!(
+            "Job lock {} is missing while runner services exist; run `runberth update` to restore it",
+            path.display()
+        );
     } else {
         Ok(None)
     }
@@ -619,6 +624,7 @@ pub fn execute(inventory: &Inventory, api: Option<&dyn Api>, github_removed: boo
     drop(lock);
     if shared {
         system::remove_tree(Path::new(paths::LOCK_DIR))?;
+        system::remove_file_if_present(Path::new(paths::LOCK_TMPFILES))?;
         if system::group_id(paths::RUNNER_GROUP)?.is_some() {
             system::run("groupdel", &[paths::RUNNER_GROUP])?;
         }

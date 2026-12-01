@@ -326,10 +326,11 @@ pub fn enable(idle_minutes: u64) -> Result<()> {
                 system::run("systemctl", &["daemon-reload"])?;
                 system::run("systemctl", &["restart", DOCK_UNIT])
             } else {
-                if let Err(error) = system::run("systemctl", &["disable", "--now", DOCK_UNIT])
-                    && Systemd.is_active(DOCK_UNIT)
-                {
-                    return Err(error);
+                // Nested, not a let chain: the minimum Rust, 1.87, has none.
+                if let Err(error) = system::run("systemctl", &["disable", "--now", DOCK_UNIT]) {
+                    if Systemd.is_active(DOCK_UNIT) {
+                        return Err(error);
+                    }
                 }
                 system::remove_file_if_present(&path)?;
                 system::run("systemctl", &["daemon-reload"])

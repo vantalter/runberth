@@ -142,6 +142,12 @@ fn package_job_lock(command: &str, lock: &Path, registry: &Path) -> Result<Optio
     ) {
         return Ok(None);
     }
+    // install-host makes the lock. With none, nothing can hold one, so it
+    // goes ahead and restores it, as after a reboot cleared /var/lock on a
+    // server installed before the lock was recreated at boot.
+    if command == "install-host" && !system::present(lock) {
+        return Ok(None);
+    }
     // Configuration is written before the lock during first installation.
     // Only existing runner services make a missing lock unsafe to recreate.
     let services_exist = cleanup::inventory(registry)?

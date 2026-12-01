@@ -25,6 +25,9 @@ enum Wake {
         server: Box<config::Server>,
         repo: String,
         sha: String,
+        /// Whether to try this manifest again on a later refresh: not after
+        /// a clean failure, which would only fail and notify again.
+        retry: bool,
     },
     /// The menu is opening: refresh unless the last refresh is recent.
     MenuOpened,
@@ -304,7 +307,7 @@ pub unsafe extern "C" fn runberth_app_event(kind: *const c_char, value: *const c
             let target = settings_target(&value);
             in_background(move || match target {
                 Ok(target) => install_in_app(&["update".to_owned()], Some(target)),
-                Err(error) => activity::record("install", "Server update cancelled", false, &error),
+                Err(error) => activity::record("install-cancelled", "Server update cancelled", false, &error),
             });
         }
         "install-server" => match install_arguments(&value) {
@@ -314,7 +317,9 @@ pub unsafe extern "C" fn runberth_app_event(kind: *const c_char, value: *const c
                     .and_then(|choice| settings_target(choice["connection"].as_str().unwrap_or_default()));
                 in_background(move || match target {
                     Ok(target) => install_in_app(&args, Some(target)),
-                    Err(error) => activity::record("install", "Server install cancelled", false, &error),
+                    Err(error) => {
+                        activity::record("install-cancelled", "Server install cancelled", false, &error)
+                    }
                 });
             }
             Err(error) => native::settings_status(
@@ -572,15 +577,21 @@ fn start_sync(repo: String, sha: String, config: config::Config) -> bool {
     }
     in_background(move || {
         let mut output = String::new();
-        let mut mutating = false;
         let result = stream_with_config(&config, &["sync", &repo], true, |line| {
-            mutating |= activity::numbered(line).is_some_and(|(number, _, _)| number >= 2);
             activity.step(line);
             output.push_str(line);
             output.push('\n');
         });
-        let uncertain =
-            result.as_ref().err().is_some_and(|error| error.uncertain) || (result.is_err() && mutating);
+        // A sync can run again: it applies the manifest as it is. Only a
+        // lost connection leaves its outcome unknown; a clean failure, as a
+        // package that does not exist, is a result to fix in the manifest.
+        let uncertain = result.as_ref().err().is_some_and(|error| error.uncertain);
+        // A busy job lock is a reason to try later; other failures wait
+        // for the manifest to change.
+        let retry = match &result {
+            Ok(()) => false,
+            Err(error) => error.uncertain || error.message.contains("job lock is still held"),
+        };
         let (ok, title, body) = match result {
             Ok(()) => (true, format!("Synced {name}"), sync_summary(&output)),
             Err(error) => (false, format!("Couldn't sync {name}"), error.message),
@@ -605,6 +616,7 @@ fn start_sync(repo: String, sha: String, config: config::Config) -> bool {
                 server: Box::new(server.clone()),
                 repo,
                 sha,
+                retry,
             });
         }
     });
@@ -1042,6 +1054,7 @@ fn cleanup_server(activity: activity::Handle, config: &config::Config, plan: &st
         Ok(fingerprint) => fingerprint,
         Err(error) => return activity.finish(false, &error),
     };
+    let mut started = false;
     let result = stream_with_config(
         config,
         &[
@@ -1053,25 +1066,36 @@ fn cleanup_server(activity: activity::Handle, config: &config::Config, plan: &st
         ],
         true,
         |line| {
+            started |= activity::numbered(line).is_some();
             activity.step(line);
         },
-    )
-    .map_err(|error| error.message);
+    );
+    // Refused before its first step, as for a changed plan or a held job
+    // lock, it removed nothing: a plain failure. A lost connection, or a
+    // failure partway, needs checking.
+    let uncertain = result
+        .as_ref()
+        .err()
+        .is_some_and(|error| error.uncertain || started);
+    let result = result.map_err(|error| error.message);
     if result.is_ok() {
         let server = config.server().cloned();
         if let Ok(mut removed) = REMOVED.lock() {
             *removed = server;
         }
-    } else if let Some(server) = config.server() {
-        activity::mark_uncertain("cleanup", &server.identity(), &server.label());
+    } else if uncertain {
+        if let Some(server) = config.server() {
+            activity::mark_uncertain("cleanup", &server.identity(), &server.label());
+        }
     }
     let (ok, title, body) = match result {
         Ok(()) => (true, "Removed Runberth from the server".to_owned(), String::new()),
-        Err(error) => (
+        Err(error) if uncertain => (
             false,
             "Cleanup outcome needs checking".to_owned(),
             format!("{error}. Test Connection and review a fresh cleanup plan before trying again"),
         ),
+        Err(error) => (false, "Couldn't remove Runberth".to_owned(), error),
     };
     announce(News::ended(ok), &title, &body, "");
     activity.finish(ok, &if ok { title } else { format!("{title}: {body}") });
@@ -1243,9 +1267,14 @@ fn settings_target_at(path: &std::path::Path, shown: &str) -> Result<config::Ser
         serde_json::from_str(shown).map_err(|_| "Settings did not provide a server connection".to_owned())?;
     let current = config::load(path)?;
     let fields = settings::fields(&current);
+    // As saved: trimmed, and the port as a number however it was typed.
+    let normal = |value: &serde_json::Value| match value {
+        serde_json::Value::String(text) => text.trim().to_owned(),
+        other => other.to_string(),
+    };
     if ["host", "user", "port", "key"]
         .iter()
-        .any(|field| shown[*field] != fields[*field])
+        .any(|field| normal(&shown[*field]) != normal(&fields[*field]))
     {
         return Err("Server settings changed; reopen Settings before installing or updating".into());
     }
@@ -1349,7 +1378,7 @@ fn test_connection() {
         publish_server_state(request, Some(&server), Some(&result));
         match result {
             Ok(status) => {
-                activity::clear_uncertain("install", &server.identity());
+                clear_answered(&server);
                 if let Some(kind) = activity::uncertain_kind(&server.identity()) {
                     if kind.starts_with("repo:") {
                         match check_repository_recovery(&config, &status, &kind) {
@@ -1375,17 +1404,39 @@ fn test_connection() {
             // SSH worked: the connection is fine, and the next step is to
             // install Runberth, not to fix anything.
             Err(server::Fault::NotInstalled) => {
-                activity::clear_uncertain("install", &server.identity());
+                clear_answered(&server);
                 activity.notice("Connected: Runberth is not installed; choose Install Runberth…");
             }
             Err(server::Fault::Unreachable(reason)) => {
                 activity.finish(false, &format!("Couldn't reach the server: {reason}"));
             }
+            // It answered: an interrupted install or update is what left
+            // it so, and Update Server… is the fix, so it may run.
             Err(server::Fault::Unavailable(reason)) => {
+                clear_answered(&server);
                 activity.finish(false, &format!("Couldn't read Runberth's status: {reason}"));
             }
         }
     });
+}
+
+/// What an answer from the server verifies: it is reachable and its
+/// install is in a known state, so an interrupted install or update, an
+/// unknown change, or a failed sync, which runs again safely, no longer
+/// holds changes back. Connects, disconnects, and cleanups need their own
+/// checks against the server and GitHub.
+fn clear_answered(server: &config::Server) {
+    let identity = server.identity();
+    let Some(kind) = activity::uncertain_kind(&identity) else {
+        return;
+    };
+    if kind == "install"
+        || kind == "unknown"
+        || kind.starts_with("repo:sync:")
+        || kind.starts_with("repo:unknown:")
+    {
+        activity::clear_uncertain(&kind, &identity);
+    }
 }
 
 fn check_repository_recovery(
@@ -1835,8 +1886,15 @@ fn poll(receiver: Receiver<Wake>) {
                     activities_to_settings();
                 }
                 Ok(Wake::Refresh) | Err(RecvTimeoutError::Timeout) => break,
-                Ok(Wake::SyncFinished { server, repo, sha }) => {
-                    poller.sync_finished(&server, &repo, &sha);
+                Ok(Wake::SyncFinished {
+                    server,
+                    repo,
+                    sha,
+                    retry,
+                }) => {
+                    if retry {
+                        poller.sync_finished(&server, &repo, &sha);
+                    }
                     break;
                 }
                 Ok(Wake::MenuOpened) if refreshed.elapsed() >= RECENT => break,
@@ -2045,6 +2103,15 @@ mod tests {
         std::fs::write(&path, r#"{"server":{"host":"first"}}"#).unwrap();
         let shown = settings::fields(&config::load(&path).unwrap()).to_string();
         assert_eq!(settings_target_at(&path, &shown).unwrap().host, "first");
+        // Spaces and a port typed as text are what Settings sends, and
+        // what it saves without: the same server.
+        let mut typed = settings::fields(&config::load(&path).unwrap());
+        typed["host"] = serde_json::json!(" first ");
+        typed["port"] = serde_json::json!("22");
+        assert_eq!(
+            settings_target_at(&path, &typed.to_string()).unwrap().host,
+            "first"
+        );
         std::fs::write(&path, r#"{"server":{"host":"second"}}"#).unwrap();
         assert!(settings_target_at(&path, &shown).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
