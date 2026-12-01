@@ -34,10 +34,12 @@ pub fn server_is_older(version: &str) -> bool {
 }
 
 fn version_is_older(server: &str, app: &str) -> bool {
+    // "1.2.3-rc.4" counts its candidate; any other suffix, as "-dev",
+    // compares by the version before it, as earlier apps did.
     let parse = |version: &str| {
         let (base, rc) = match version.split_once("-rc.") {
             Some((base, rc)) => (base, Some(rc.parse::<u64>().ok()?)),
-            None => (version, None),
+            None => (version.split_once('-').map_or(version, |(base, _)| base), None),
         };
         Some((numeric(base)?, rc))
     };
@@ -134,6 +136,8 @@ mod tests {
     fn server_candidates_sort_before_the_final_version() {
         assert!(version_is_older("1.2.3-rc.1", "1.2.3"));
         assert!(version_is_older("1.2.3-rc.2", "1.2.3-rc.10"));
+        assert!(version_is_older("1.2.2-dev", "1.2.3"));
+        assert!(!version_is_older("1.2.3-dev", "1.2.3"));
         assert!(!version_is_older("1.2.3", "1.2.3-rc.10"));
         assert!(!version_is_older("1.2.3-rc.10", "1.2.3-rc.2"));
         assert!(!version_is_older("1.2.3-rc.1", "1.2.3-rc.1"));

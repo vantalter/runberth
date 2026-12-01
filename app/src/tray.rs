@@ -894,6 +894,7 @@ fn report_unfinished() {
         Ok(None) => return,
         Err(error) => {
             activity::mark_uncertain("unknown", "", "the server");
+            activity::forget_unfinished_once_held();
             activity::record("interrupted", "Interrupted server change", false, &error);
             return;
         }
@@ -918,6 +919,9 @@ fn report_unfinished() {
         unfinished.target_identity.clone()
     };
     activity::mark_uncertain(&kind, &identity, &target);
+    // Reported once: from now on the saved hold says it, not the journal,
+    // which would announce the same interruption at every launch.
+    activity::forget_unfinished_once_held();
     let result = format!(
         "{} was interrupted: Runberth quit before it ended. Check {target}'s state before trying again",
         unfinished.title
@@ -1120,14 +1124,14 @@ fn install_in_app(args: &[String], target: Option<config::Server>) {
     );
     let target = match target {
         Ok(target) => target,
-        Err(error) => return finish_install(activity, change, Err(error), None),
+        Err(error) => return finish_install(activity, change, Err(error), None, false),
     };
     if let Err(error) = activity.set_target(&target) {
         return activity.finish(false, &error);
     }
     let pinned = match serde_json::to_string(&target) {
         Ok(pinned) => pinned,
-        Err(error) => return finish_install(activity, change, Err(error.to_string()), None),
+        Err(error) => return finish_install(activity, change, Err(error.to_string()), None, false),
     };
     let result = run_self_streaming(args, &pinned, |line| activity.step(line));
     match result {
@@ -1138,14 +1142,24 @@ fn install_in_app(args: &[String], target: Option<config::Server>) {
         {
             activity.step("sudo asks for the server's password: continue in Terminal");
             let result = crate::terminal::run(args, &pinned);
-            finish_install(activity, change, result, Some(&target));
+            // Out of sight in Terminal: it may have changed the server.
+            finish_install(activity, change, result, Some(&target), true);
         }
-        result => finish_install(
-            activity,
-            change,
-            result.map_err(|output| last_line(&output)),
-            Some(&target),
-        ),
+        result => {
+            // Steps 1 to 4 check the server and copy files to a staging
+            // folder; step 5, install-host, is the first to change it.
+            let touched = result
+                .as_ref()
+                .err()
+                .is_none_or(|output| output.contains("[5/7]"));
+            finish_install(
+                activity,
+                change,
+                result.map_err(|output| last_line(&output)),
+                Some(&target),
+                touched,
+            );
+        }
     }
     wake(Wake::Refresh);
 }
@@ -1155,7 +1169,14 @@ fn finish_install(
     change: Change,
     result: Result<(), String>,
     target: Option<&config::Server>,
+    touched: bool,
 ) {
+    // Failed before changing the server: a plain failure, nothing to verify.
+    if let (Err(error), false) = (&result, touched) {
+        let (title, body) = (change.failed().to_owned(), error.clone());
+        announce(News::Problem, &title, &body, "");
+        return activity.finish(false, &format!("{title}: {body}"));
+    }
     let result = result.and_then(|()| {
         let target = target.ok_or("The server target was not captured".to_owned())?;
         match server::check(target) {
@@ -1402,9 +1423,11 @@ fn test_connection() {
                 );
             }
             // SSH worked: the connection is fine, and the next step is to
-            // install Runberth, not to fix anything.
+            // install Runberth, not to fix anything. A cleanup that lost its
+            // connection plainly finished: nothing is left to review.
             Err(server::Fault::NotInstalled) => {
                 clear_answered(&server);
+                activity::clear_uncertain("cleanup", &server.identity());
                 activity.notice("Connected: Runberth is not installed; choose Install Runberth…");
             }
             Err(server::Fault::Unreachable(reason)) => {
@@ -1489,24 +1512,6 @@ fn check_repository_recovery(
                 "{repo}: local runner {}, GitHub registration {}. State agrees; review before retrying",
                 if local.is_some() { "present" } else { "absent" },
                 if remote { "present" } else { "absent" }
-            ))
-        }
-        "sync" => {
-            let local = local.ok_or("The repository is no longer connected on the server")?;
-            let github_sha = github
-                .manifest_sha(repo)?
-                .ok_or("The repository's Runberth manifest is missing on GitHub")?;
-            let applied = local
-                .manifest_sha
-                .as_deref()
-                .ok_or("The server cannot report the applied manifest")?;
-            if applied != github_sha {
-                return Err(format!(
-                    "{repo}: server manifest {applied}, GitHub manifest {github_sha}; inspect the incomplete sync before retrying"
-                ));
-            }
-            Ok(format!(
-                "{repo}: server and GitHub agree on manifest {applied}. Review before retrying"
             ))
         }
         _ => Err("Unknown interrupted repository operation".into()),

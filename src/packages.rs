@@ -191,8 +191,9 @@ pub fn request(registry: &Registry, requester: &str, wanted: &[String]) -> Resul
     let wanted: Vec<String> = normalized_names(wanted.iter().cloned(), native)
         .into_iter()
         .collect();
+    let previous = normalized_requests(registry.requests()?, native);
     let plan = plan(
-        &normalized_requests(registry.requests()?, native),
+        &previous,
         requester,
         &wanted,
         &normalized_names(installed()?, native),
@@ -211,6 +212,17 @@ pub fn request(registry: &Registry, requester: &str, wanted: &[String]) -> Resul
             );
         }
         report.installed = plan.install.clone();
+        // Record the new requests at once, with the old ones still there
+        // until purging succeeds: a failed purge must not leave what was
+        // just installed unrequested, and so unprotected from another
+        // repository's purge.
+        let mut both = previous.clone();
+        for (package, requesters) in &plan.requests {
+            both.entry(package.clone())
+                .or_default()
+                .extend(requesters.iter().cloned());
+        }
+        registry.set_requests(&both)?;
     }
     // Keep the old requests until purging succeeds. If apt fails or this
     // process stops, the next attempt must still find packages to release.

@@ -136,6 +136,16 @@ fn run_cleanup(flags: &[&str]) -> Result<()> {
 }
 
 fn package_job_lock(command: &str, lock: &Path, registry: &Path) -> Result<Option<std::fs::File>> {
+    package_job_lock_within(command, lock, registry, cleanup::LOCK_WAIT)
+}
+
+/// As package_job_lock, waiting up to `wait` for a running build.
+fn package_job_lock_within(
+    command: &str,
+    lock: &Path,
+    registry: &Path,
+    wait: std::time::Duration,
+) -> Result<Option<std::fs::File>> {
     if !matches!(
         command,
         "connect" | "sync" | "add-packages" | "track-packages" | "install-host"
@@ -154,7 +164,7 @@ fn package_job_lock(command: &str, lock: &Path, registry: &Path) -> Result<Optio
         .runners
         .iter()
         .any(|runner| runner.unit.is_some());
-    cleanup::lock_idle_job(lock, services_exist)
+    cleanup::lock_idle_job_within(lock, services_exist, wait)
 }
 
 /// Run a command; `Some(code)` passes a child's exit code through.
@@ -302,7 +312,13 @@ mod tests {
             "install-host",
         ] {
             assert!(
-                package_job_lock(command, &lock, &dir.path().join("registry")).is_err(),
+                package_job_lock_within(
+                    command,
+                    &lock,
+                    &dir.path().join("registry"),
+                    std::time::Duration::ZERO
+                )
+                .is_err(),
                 "{command}"
             );
         }

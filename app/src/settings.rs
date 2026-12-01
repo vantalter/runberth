@@ -139,9 +139,16 @@ fn apply_unlocked(path: &Path, form: &Value) -> Result<(), String> {
         id @ ("all" | "failures" | "off") => id,
         _ => "all",
     };
-    if fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
-        return Err("Refusing to write settings through a symlink".into());
-    }
+    // A link, as into a dotfiles repository, is written at its target, so
+    // the link stays a link and the atomic write replaces the real file.
+    let resolved;
+    let path = if fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        resolved = fs::canonicalize(path)
+            .map_err(|error| format!("Cannot follow the settings link {}: {error}", path.display()))?;
+        resolved.as_path()
+    } else {
+        path
+    };
     let current =
         fs::read_to_string(path).map_err(|error| format!("Cannot read {}: {error}", path.display()))?;
     let mut settings: Value = serde_json::from_str(&current)
@@ -240,6 +247,23 @@ mod tests {
         assert_eq!(fields(&config)["port"], "2222");
         assert_eq!(fields(&config)["notifications"], "failures");
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_linked_settings_file_is_written_at_its_target() {
+        let target = temp("link-target");
+        fs::write(&target, r#"{"server": {"host": "old"}}"#).unwrap();
+        let link = target.with_file_name(format!(
+            "{}-link.json",
+            target.file_stem().unwrap().to_string_lossy()
+        ));
+        let _ = fs::remove_file(&link);
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        apply(&link, &form()).unwrap();
+        // Still a link, and the file it points at has the change.
+        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert_eq!(config::load(&target).unwrap().server().unwrap().host, "192.0.2.1");
+        let _ = fs::remove_file(&link);
     }
 
     #[test]

@@ -347,7 +347,13 @@ pub fn enable(idle_minutes: u64) -> Result<()> {
         let unit = unit_name(&runner.entry.repo);
         // Disabling boot start does not stop a listener already serving a
         // job. The dock observes it and stops it after the idle interval.
-        system::run("systemctl", &["disable", &unit])?;
+        // Should one fail, both modes would start that runner at boot: say
+        // so, as running this again finishes the switch.
+        if let Err(error) = system::run("systemctl", &["disable", &unit]) {
+            bail!(
+                "{error}; the dock is on, but {unit} still starts at boot too: run `runberth on-demand on` again"
+            );
+        }
     }
     println!(
         "On-demand runners on: the dock starts a runner when work arrives and stops it after {} idle minutes",
@@ -376,9 +382,18 @@ pub fn disable() -> Result<()> {
     }
     // Keep recovery possible until all persistent listeners have started.
     if on_demand() {
-        system::run("systemctl", &["disable", "--now", DOCK_UNIT])?;
-        system::remove_file_if_present(&unit_path())?;
-        system::run("systemctl", &["daemon-reload"])?;
+        // Every runner already runs on its own: should the dock fail to go,
+        // both would start at boot. Running this again finishes the switch.
+        let removed = (|| {
+            system::run("systemctl", &["disable", "--now", DOCK_UNIT])?;
+            system::remove_file_if_present(&unit_path())?;
+            system::run("systemctl", &["daemon-reload"])
+        })();
+        if let Err(error) = removed {
+            bail!(
+                "{error}; every runner runs on its own, but the dock may still start at boot: run `runberth on-demand off` again"
+            );
+        }
     }
     println!("On-demand runners off: every connected runner runs all the time");
     Ok(())

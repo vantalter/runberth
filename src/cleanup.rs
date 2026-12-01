@@ -491,7 +491,18 @@ pub fn disconnect(repo: &str, api: Option<&dyn Api>, github_removed: bool) -> Re
     Ok(())
 }
 
+/// How long a change waits for a running build to release the job lock.
+pub const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
 pub fn lock_idle_job(path: &Path, services_exist: bool) -> Result<Option<File>> {
+    lock_idle_job_within(path, services_exist, LOCK_WAIT)
+}
+
+pub fn lock_idle_job_within(
+    path: &Path,
+    services_exist: bool,
+    wait: std::time::Duration,
+) -> Result<Option<File>> {
     if system::present(path) {
         if system::is_symlink(path) {
             bail!("Job lock is a symlink: {}", path.display());
@@ -501,8 +512,22 @@ pub fn lock_idle_job(path: &Path, services_exist: bool) -> Result<Option<File>> 
             .write(true)
             .open(path)
             .context(path.display())?;
-        if !try_lock(lock.as_raw_fd())? {
-            bail!("A job lock is still held; inspect running builds");
+        // Another repository's build holds it: wait for that build rather
+        // than fail at once, saying so, as builds take minutes.
+        let started = std::time::Instant::now();
+        let mut said = false;
+        while !try_lock(lock.as_raw_fd())? {
+            if started.elapsed() >= wait {
+                bail!(
+                    "A job lock is still held: a build has run for more than {} minutes; try again after it finishes",
+                    wait.as_secs() / 60
+                );
+            }
+            if !said {
+                println!("Waiting for a running build to finish before changing the server");
+                said = true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500).min(wait));
         }
         Ok(Some(lock))
     } else if services_exist {
@@ -554,9 +579,40 @@ pub fn execute(inventory: &Inventory, api: Option<&dyn Api>, github_removed: boo
     // before anything else.
     // Each step says what it does before it starts: the desktop app shows
     // these lines while a cleanup of several minutes runs.
+    use crate::dock::Services;
     use crate::progress::{CLEANUP, step};
     step(1, CLEANUP, "Closing the on-demand sessions");
     let dock_was_running = crate::dock::pause_dock()?;
+    // Undoes steps 1 and 2: the runners that were running start again, and
+    // the dock resumes, so a refusal leaves every repository as it was.
+    let restore = |stopped: &[&str]| -> Result<()> {
+        for unit in stopped {
+            crate::dock::Systemd.start(unit)?;
+        }
+        crate::dock::resume_dock(dock_was_running)
+    };
+    // Stop every runner before removing anything: once stopped, none can
+    // take a new job, so a worker that appears here leaves nothing changed.
+    step(2, CLEANUP, "Stopping the runners");
+    let mut stopped = Vec::new();
+    for unit in inventory
+        .runners
+        .iter()
+        .filter_map(|runner| runner.unit.as_deref())
+    {
+        if crate::dock::worker_running(unit) {
+            let refused = format!("A job worker appeared in {unit}; retry cleanup after it finishes");
+            if let Err(resume) = restore(&stopped) {
+                bail!("{refused}; also could not restart the runners: {resume}");
+            }
+            bail!("{refused}");
+        }
+        let was_active = crate::dock::Systemd.is_active(unit);
+        system::run("systemctl", &["stop", unit])?;
+        if was_active {
+            stopped.push(unit);
+        }
+    }
     // Keep services and the dock configuration intact until GitHub accepts
     // removal. A rejected token must not switch every repository offline.
     let unregister_result = (|| {
@@ -568,26 +624,16 @@ pub fn execute(inventory: &Inventory, api: Option<&dyn Api>, github_removed: boo
         Ok(())
     })();
     if let Err(error) = unregister_result {
-        if let Err(resume) = crate::dock::resume_dock(dock_was_running) {
-            bail!("{error}; also could not resume the dock: {resume}");
+        if let Err(resume) = restore(&stopped) {
+            bail!("{error}; also could not restart the runners: {resume}");
         }
         return Err(error);
     }
-    step(2, CLEANUP, "Stopping the runners");
+    // Only now, with the registrations gone, the dock itself goes.
     if crate::dock::on_demand() {
         system::run("systemctl", &["disable", "--now", crate::dock::DOCK_UNIT])?;
         system::remove_file_if_present(&crate::dock::unit_path())?;
         system::run("systemctl", &["daemon-reload"])?;
-    }
-    for unit in inventory
-        .runners
-        .iter()
-        .filter_map(|runner| runner.unit.as_deref())
-    {
-        if crate::dock::worker_running(unit) {
-            bail!("A job worker appeared in {unit}; retry cleanup after it finishes");
-        }
-        system::run("systemctl", &["stop", unit])?;
     }
     step(3, CLEANUP, "Removing runner services");
     for unit in inventory
@@ -659,12 +705,22 @@ mod tests {
             .unwrap();
         assert!(try_lock(held.as_raw_fd()).unwrap());
         assert!(
-            lock_idle_job(&path, true)
+            lock_idle_job_within(&path, true, std::time::Duration::ZERO)
                 .unwrap_err()
                 .0
                 .contains("job lock is still held")
         );
-        drop(held);
+        // A build that ends during the wait lets the change go ahead.
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            drop(held);
+        });
+        assert!(
+            lock_idle_job_within(&path, true, std::time::Duration::from_secs(10))
+                .unwrap()
+                .is_some()
+        );
+        releaser.join().unwrap();
         assert!(lock_idle_job(&path, true).unwrap().is_some());
         assert!(lock_idle_job(&dir.path().join("missing"), true).is_err());
     }

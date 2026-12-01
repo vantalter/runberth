@@ -588,6 +588,14 @@ pub fn take_unfinished() -> Result<Option<Unfinished>, String> {
     take_unfinished_at(&unfinished_path())
 }
 
+/// Removes the journal of an interrupted change once its hold is saved,
+/// which then reports it; kept while only the journal remembers it.
+pub fn forget_unfinished_once_held() {
+    if uncertain_path().exists() {
+        let _ = std::fs::remove_file(unfinished_path());
+    }
+}
+
 fn take_unfinished_at(path: &std::path::Path) -> Result<Option<Unfinished>, String> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
