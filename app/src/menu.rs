@@ -81,11 +81,16 @@ impl Builder {
     fn id(&mut self) -> u32 {
         // Native menus update asynchronously. Never let an old click name a
         // different action; stale IDs are absent from the current action map.
-        NEXT_ID
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| {
-                (id < i32::MAX as u32).then_some(id + 1)
-            })
-            .expect("menu IDs exhausted")
+        // A compare-and-swap loop, as fetch_update is deprecated on newer
+        // Rust and its replacement, try_update, is missing from 1.87.
+        let mut id = NEXT_ID.load(Ordering::Relaxed);
+        loop {
+            assert!(id < i32::MAX as u32, "menu IDs exhausted");
+            match NEXT_ID.compare_exchange_weak(id, id + 1, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(previous) => return previous,
+                Err(current) => id = current,
+            }
+        }
     }
     /// A line that says something rather than does something: drawn as
     /// readable text on macOS, not as a greyed-out command.
