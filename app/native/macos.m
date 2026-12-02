@@ -187,13 +187,17 @@ static NSTabViewItem *pane(NSString *title, NSImage *image, NSView *content) {
     NSView *view = [[NSView alloc] init];
     content.translatesAutoresizingMaskIntoConstraints = NO;
     [view addSubview:content];
-    // Centred at the top: every tab shares the window's size, which the
-    // largest sets, so a smaller one leaves space below, never stretched.
+    // Centred at the top. The window takes each tab's height as it shows,
+    // growing or shrinking smoothly; the bottom margin gives way meanwhile,
+    // below the window's own size, so a taller tab never makes the window
+    // jump to its height before the animation does.
+    NSLayoutConstraint *bottom = [content.bottomAnchor constraintLessThanOrEqualToAnchor:view.bottomAnchor constant:-20];
+    bottom.priority = NSLayoutPriorityWindowSizeStayPut - 10;
     [NSLayoutConstraint activateConstraints:@[
         [content.topAnchor constraintEqualToAnchor:view.topAnchor constant:20],
         [content.leadingAnchor constraintGreaterThanOrEqualToAnchor:view.leadingAnchor constant:30],
         [content.centerXAnchor constraintEqualToAnchor:view.centerXAnchor],
-        [content.bottomAnchor constraintLessThanOrEqualToAnchor:view.bottomAnchor constant:-20],
+        bottom,
     ]];
     controller.view = view;
     NSTabViewItem *item = [NSTabViewItem tabViewItemWithViewController:controller];
@@ -1168,6 +1172,19 @@ static NSScrollView *readingView(CGFloat height) {
 }
 @end
 
+/* The Settings tabs, which say when another is chosen, so the window can
+ * take that tab's height. */
+@interface SettingsTabs : NSTabViewController
+@property(copy) void (^selected)(void);
+@end
+@implementation SettingsTabs
+- (void)tabView:(NSTabView *)tabView didSelectTabViewItem:(NSTabViewItem *)item {
+    [super tabView:tabView didSelectTabViewItem:item];
+    if (self.selected)
+        self.selected();
+}
+@end
+
 /* Server, GitHub, and General tabs. Edits are saved to settings.json shortly
  * after typing stops; Rust validates them and reports problems back. */
 @interface Settings : NSObject <NSWindowDelegate, NSTextFieldDelegate>
@@ -1766,15 +1783,17 @@ static NSString *const CommandLinePath = @"/usr/local/bin/runberth";
 - (void)toggleConnectionDetails:(NSButton *)sender {
     self.connectionDetails.hidden = sender.state != NSControlStateValueOn;
     sender.image = symbol(self.connectionDetails.hidden ? @"chevron.right" : @"chevron.down", nil);
-    [self resizeServerPane];
+    [self fitWindowToTab:YES];
 }
-/* One size for every tab, the largest tab's, so switching tabs never
- * resizes the window; called again when the Server tab's content changes
- * height, as its error details open or close. */
-- (void)resizeServerPane {
+/* The window fits the chosen tab: as wide as the widest tab, so switching
+ * never moves it sideways, and as tall as this one. Called again when the
+ * Server tab's content changes height, as its error details open or close.
+ * Animated, the window grows or shrinks smoothly, keeping its top edge. */
+- (void)fitWindowToTab:(BOOL)animate {
     NSTabViewController *tabs = (NSTabViewController *)self.window.contentViewController;
-    if (![tabs isKindOfClass:NSTabViewController.class])
+    if (![tabs isKindOfClass:NSTabViewController.class] || tabs.tabViewItems.count == 0)
         return;
+    NSInteger selected = MAX(tabs.selectedTabViewItemIndex, 0);
     NSSize size = NSZeroSize;
     for (NSTabViewItem *item in tabs.tabViewItems) {
         // Measured from each tab's content, as its view keeps the size it
@@ -1782,16 +1801,12 @@ static NSString *const CommandLinePath = @"/usr/local/bin/runberth";
         NSView *content = item.viewController.view.subviews.firstObject;
         [content layoutSubtreeIfNeeded];
         NSSize fitting = content.fittingSize;
+        size.width = MAX(size.width, ceil(fitting.width) + 60);
         // In steps of 4 points: a tab's text measures a point taller once
         // it has been on screen, which must not move the window.
-        size.width = MAX(size.width, ceil(fitting.width) + 60);
-        size.height = MAX(size.height, ceil(fitting.height / 4) * 4 + 40);
+        if (item == tabs.tabViewItems[selected])
+            size.height = ceil(fitting.height / 4) * 4 + 40;
     }
-    for (NSTabViewItem *item in tabs.tabViewItems)
-        item.viewController.preferredContentSize = size;
-    if (!self.window)
-        return;
-    // The window's content takes that size, keeping its top edge.
     NSRect frame = self.window.frame;
     NSRect content = [self.window contentRectForFrameRect:frame];
     if (fabs(NSWidth(content) - size.width) < 0.5 && fabs(NSHeight(content) - size.height) < 0.5)
@@ -1800,7 +1815,15 @@ static NSString *const CommandLinePath = @"/usr/local/bin/runberth";
     NSRect fitted = [self.window frameRectForContentRect:content];
     fitted.origin.y = NSMaxY(frame) - NSHeight(fitted);
     fitted.origin.x = NSMinX(frame);
-    [self.window setFrame:fitted display:YES animate:NO];
+    if (!animate || !self.window.visible || NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion) {
+        [self.window setFrame:fitted display:YES animate:NO];
+        return;
+    }
+    [NSAnimationContext runAnimationGroup:^(NSAnimationContext *context) {
+      context.duration = 0.25;
+      context.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
+      [self.window.animator setFrame:fitted display:YES];
+    }];
 }
 /* Render the explicit result for these connection fields. A settings error
  * or active operation takes precedence; test outcomes stay in Activity. */
@@ -1886,7 +1909,7 @@ static NSString *const CommandLinePath = @"/usr/local/bin/runberth";
     self.installButton.enabled = self.installButton.enabled && !busy;
     self.installButton.hidden = !has && ![state isEqualToString:@"absent"];
     self.installButton.bezelColor = [state isEqualToString:@"absent"] ? NSColor.controlAccentColor : nil;
-    [self resizeServerPane];
+    [self fitWindowToTab:YES];
 }
 - (void)openActivity:(id)sender {
     [activityWindow() showActivity:nil];
@@ -2023,16 +2046,20 @@ static NSString *shellQuoted(NSString *path) {
     [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:DonateURL]];
 }
 - (void)build {
-    NSTabViewController *tabs = [[NSTabViewController alloc] init];
+    SettingsTabs *tabs = [[SettingsTabs alloc] init];
     tabs.tabStyle = NSTabViewControllerTabStyleToolbar;
     [tabs addTabViewItem:pane(@"Server", symbol(@"server.rack", @"Server"), [self server])];
     [tabs addTabViewItem:pane(@"GitHub", symbol(@"key", @"GitHub"), [self github])];
     [tabs addTabViewItem:pane(@"General", symbol(@"gearshape", @"General"), [self general])];
     [tabs addTabViewItem:pane(@"Updates", symbol(@"arrow.triangle.2.circlepath", @"Updates"), [self updates])];
     [tabs addTabViewItem:pane(@"Support", symbol(@"heart", @"Support"), [self support])];
+    __weak Settings *weakSelf = self;
+    tabs.selected = ^{
+      [weakSelf fitWindowToTab:YES];
+    };
     self.window = [NSWindow windowWithContentViewController:tabs];
     self.window.styleMask = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable;
-    [self resizeServerPane];
+    [self fitWindowToTab:NO];
     self.window.releasedWhenClosed = NO;
     self.window.delegate = self;
     // Tab follows the reading order, as controls appear and hide.
@@ -2071,9 +2098,9 @@ static NSString *shellQuoted(NSString *path) {
     // Since macOS 14 an app cannot always activate itself; show the window anyway.
     [self.window orderFrontRegardless];
     // Text lays out to its final height only once the window shows: measure
-    // again then, so the shared size does not move by a point later.
+    // again then, so the window does not move by a point later.
     dispatch_async(dispatch_get_main_queue(), ^{
-      [self resizeServerPane];
+      [self fitWindowToTab:NO];
     });
     // No field is selected on opening, so a glance cannot overwrite the
     // host; Tab moves to it.

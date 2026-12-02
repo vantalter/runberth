@@ -34,7 +34,23 @@ int main(void) {
             [subject refreshServer];
             if (subject.installButton.enabled || subject.cleanupButton.enabled)
                 return 3;
-            puts("Settings construction, status transitions, and disclosure passed");
+            // Each tab sets the window's height; the width and top edge stay.
+            // The window is not visible here, so the resize is immediate.
+            NSTabViewController *tabs = (NSTabViewController *)subject.window.contentViewController;
+            NSRect server = subject.window.frame;
+            NSMutableSet *heights = [NSMutableSet set];
+            for (NSInteger index = 0; index < (NSInteger)tabs.tabViewItems.count; index++) {
+                tabs.selectedTabViewItemIndex = index;
+                NSRect frame = subject.window.frame;
+                if (fabs(NSWidth(frame) - NSWidth(server)) > 0.5 || fabs(NSMaxY(frame) - NSMaxY(server)) > 0.5)
+                    return 4;
+                [heights addObject:@(NSHeight(frame))];
+            }
+            tabs.selectedTabViewItemIndex = 0;
+            if (heights.count < 2 || fabs(NSHeight(subject.window.frame) - NSHeight(server)) > 0.5)
+                return 5;
+            printf("Tab heights: %s\n", [[heights.allObjects valueForKey:@"description"] componentsJoinedByString:@", "].UTF8String);
+            puts("Settings construction, status transitions, disclosure, and tab sizes passed");
             return 0;
         } @catch (NSException *exception) {
             fprintf(stderr, "%s: %s\n", exception.name.UTF8String, exception.reason.UTF8String);
