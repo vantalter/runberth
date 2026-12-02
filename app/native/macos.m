@@ -1284,7 +1284,11 @@ static NSScrollView *readingView(CGFloat height) {
         label.preferredMaxLayoutWidth = 320;
         [label.widthAnchor constraintEqualToConstant:320].active = YES;
     }
-    NSStackView *actions = row(@[self.testButton, self.installButton]);
+    // One above the other, the same width: the panel, and so the window,
+    // stays narrow.
+    NSStackView *actions = column(@[self.testButton, self.installButton]);
+    actions.spacing = 8;
+    [self.installButton.widthAnchor constraintEqualToAnchor:self.testButton.widthAnchor].active = YES;
     [actions setContentHuggingPriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
     NSView *actionSpacer = [[NSView alloc] init];
     [actionSpacer setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
@@ -1325,7 +1329,7 @@ static NSScrollView *readingView(CGFloat height) {
     [grid.widthAnchor constraintEqualToConstant:ceil(grid.fittingSize.width)].active = YES;
     [NSLayoutConstraint activateConstraints:@[
         [self.connectionPanel.widthAnchor constraintEqualToAnchor:cleanup.widthAnchor],
-        [self.connectionPanel.widthAnchor constraintEqualToConstant:720],
+        [self.connectionPanel.widthAnchor constraintEqualToConstant:560],
     ]];
     return stack;
 }
