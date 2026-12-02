@@ -202,8 +202,17 @@ static NSTabViewItem *pane(NSString *title, NSImage *image, NSView *content) {
     ]];
     controller.view = view;
     NSTabViewItem *item = [NSTabViewItem tabViewItemWithViewController:controller];
+    item.identifier = title;
     item.image = image;
     return item;
+}
+
+/* A tab's content size, measured from the content rather than the tab's
+ * view, which keeps the size it was last given. */
+static NSSize fittingTab(NSTabViewItem *item) {
+    NSView *content = item.viewController.view.subviews.firstObject;
+    [content layoutSubtreeIfNeeded];
+    return content.fittingSize;
 }
 
 /* A status line that always takes one line, empty or not, so a message
@@ -1448,7 +1457,7 @@ static NSString *const StoredTokenMask = @"••••••••••••�
     self.token = [[NSSecureTextField alloc] init];
     self.token.placeholderString = @"github_pat_… or ghp_…";
     self.token.delegate = self;
-    [self.token.widthAnchor constraintEqualToConstant:260].active = YES;
+    [self.token.widthAnchor constraintEqualToConstant:244].active = YES;
     self.tokenState = statusLine(300);
     self.saveTokenButton = pushButton(@"Save", self, @selector(saveToken:));
     self.saveTokenButton.enabled = NO;
@@ -1786,23 +1795,23 @@ static NSString *const CommandLinePath = @"/usr/local/bin/runberth";
     sender.image = symbol(self.connectionDetails.hidden ? @"chevron.right" : @"chevron.down", nil);
     [self fitWindowToTab:YES];
 }
-/* The window fits the chosen tab, its width and its height. Called again
- * when the Server tab's content changes height, as its error details open
- * or close. Animated, the window grows or shrinks smoothly, keeping its top
- * edge and its centre, so the toolbar's tabs stay where they were. */
+/* The window fits the chosen tab's height. The Server tab, the widest,
+ * has its own width; the others share the General tab's, so moving among
+ * them changes only the height. Called again when the Server tab's content
+ * changes height, as its error details open or close. Animated, the window
+ * grows or shrinks smoothly, keeping its top edge and its centre, so the
+ * toolbar's tabs stay where they were. */
 - (void)fitWindowToTab:(BOOL)animate {
     NSTabViewController *tabs = (NSTabViewController *)self.window.contentViewController;
     if (![tabs isKindOfClass:NSTabViewController.class] || tabs.tabViewItems.count == 0)
         return;
-    NSTabViewItem *item = tabs.tabViewItems[MAX(tabs.selectedTabViewItemIndex, 0)];
-    // Measured from the tab's content, as its view keeps the size it was
-    // last given.
-    NSView *tab = item.viewController.view.subviews.firstObject;
-    [tab layoutSubtreeIfNeeded];
-    NSSize fitting = tab.fittingSize;
+    NSInteger selected = MAX(tabs.selectedTabViewItemIndex, 0);
+    NSTabViewItem *general = tabs.tabViewItems[[tabs.tabView indexOfTabViewItemWithIdentifier:@"General"]];
+    NSSize fitting = fittingTab(tabs.tabViewItems[selected]);
+    NSSize width = selected == 0 ? fitting : fittingTab(general);
     // In steps of 4 points: a tab's text measures a point larger once it
     // has been on screen, which must not move the window.
-    NSSize size = NSMakeSize(ceil(fitting.width / 4) * 4 + 60, ceil(fitting.height / 4) * 4 + 40);
+    NSSize size = NSMakeSize(ceil(width.width / 4) * 4 + 60, ceil(fitting.height / 4) * 4 + 40);
     NSRect frame = self.window.frame;
     NSRect content = [self.window contentRectForFrameRect:frame];
     if (fabs(NSWidth(content) - size.width) < 0.5 && fabs(NSHeight(content) - size.height) < 0.5)

@@ -34,7 +34,9 @@ int main(void) {
             [subject refreshServer];
             if (subject.installButton.enabled || subject.cleanupButton.enabled)
                 return 3;
-            // Each tab sets the window's size; its top edge and centre stay.
+            // Server has its own size; the other tabs share one width and
+            // each sets the height. The top edge and centre stay, and every
+            // tab's content fits inside its margins.
             // The window is not visible here, so the resize is immediate.
             NSTabViewController *tabs = (NSTabViewController *)subject.window.contentViewController;
             NSRect server = subject.window.frame;
@@ -45,13 +47,19 @@ int main(void) {
                 NSRect frame = subject.window.frame;
                 if (fabs(NSMidX(frame) - NSMidX(server)) > 1 || fabs(NSMaxY(frame) - NSMaxY(server)) > 0.5)
                     return 4;
-                [widths addObject:@(NSWidth(frame))];
+                if (index > 0)
+                    [widths addObject:@(NSWidth(frame))];
+                NSRect content = [subject.window contentRectForFrameRect:frame];
+                NSSize fitting = fittingTab(tabs.tabViewItems[index]);
+                if (fitting.width + 60 > NSWidth(content) + 0.5 || fitting.height + 40 > NSHeight(content) + 0.5)
+                    return 6;
                 [heights addObject:@(NSHeight(frame))];
                 [sizes addObject:[NSString stringWithFormat:@"%@ %.0f×%.0f", tabs.tabViewItems[index].label,
                                   NSWidth(frame), NSHeight(frame)]];
             }
             tabs.selectedTabViewItemIndex = 0;
-            if (widths.count < 2 || heights.count < 2 || !NSEqualSizes(subject.window.frame.size, server.size))
+            if (widths.count != 1 || [widths containsObject:@(NSWidth(server))] || heights.count < 2 ||
+                !NSEqualSizes(subject.window.frame.size, server.size))
                 return 5;
             printf("Tab sizes: %s\n", [sizes componentsJoinedByString:@", "].UTF8String);
             puts("Settings construction, status transitions, disclosure, and tab sizes passed");
