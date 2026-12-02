@@ -342,13 +342,7 @@ pub unsafe extern "C" fn runberth_app_event(kind: *const c_char, value: *const c
                 Err(error) => {
                     // Said where the button was clicked, not only in the
                     // menu: an older server needs updating first.
-                    native::settings_status(
-                        &json!({
-                            "cleanup_error": error,
-                            "cleanup_needs_update": error.contains("update Runberth first"),
-                        })
-                        .to_string(),
-                    );
+                    native::settings_status(&json!({"cleanup_error": error}).to_string());
                     activity.finish(false, &format!("Couldn't read the cleanup plan: {error}"));
                 }
             });
@@ -1024,15 +1018,21 @@ fn read_plan() -> Result<(config::Config, String), String> {
     Ok((config, plan))
 }
 
-fn cleanup_fingerprint(plan: &str) -> Result<&str, String> {
-    let fingerprint = plan
+/// The plan's fingerprint, which the server checks again as it removes:
+/// None from servers released before it, where the app's own check, reading
+/// the plan again just before removing, binds the cleanup to what was
+/// reviewed instead.
+fn cleanup_fingerprint(plan: &str) -> Result<Option<&str>, String> {
+    let Some(fingerprint) = plan
         .lines()
         .find_map(|line| line.strip_prefix("Plan fingerprint: "))
-        .ok_or("This server cannot bind cleanup to a reviewed plan; update Runberth first")?;
+    else {
+        return Ok(None);
+    };
     if fingerprint.len() != 64 || !fingerprint.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err("The server returned an invalid cleanup plan fingerprint".into());
     }
-    Ok(fingerprint)
+    Ok(Some(fingerprint))
 }
 
 fn cleanup_matches(
@@ -1070,21 +1070,14 @@ fn cleanup_server(activity: activity::Handle, config: &config::Config, plan: &st
         Err(error) => return activity.finish(false, &error),
     };
     let mut started = false;
-    let result = stream_with_config(
-        config,
-        &[
-            "cleanup",
-            "--execute",
-            "--github-token-stdin",
-            "--expected-plan",
-            fingerprint,
-        ],
-        true,
-        |line| {
-            started |= activity::numbered(line).is_some();
-            activity.step(line);
-        },
-    );
+    let mut command = vec!["cleanup", "--execute", "--github-token-stdin"];
+    if let Some(fingerprint) = fingerprint {
+        command.extend(["--expected-plan", fingerprint]);
+    }
+    let result = stream_with_config(config, &command, true, |line| {
+        started |= activity::numbered(line).is_some();
+        activity.step(line);
+    });
     // Refused before its first step, as for a changed plan or a held job
     // lock, it removed nothing: a plain failure. A lost connection, or a
     // failure partway, needs checking.
@@ -2109,6 +2102,17 @@ mod tests {
         let captured = menu_config(Some(&original), config.clone()).unwrap();
         config.server = Some(server("second"));
         assert_eq!(captured.server(), Some(&original));
+    }
+
+    #[test]
+    fn released_servers_clean_up_without_a_plan_fingerprint() {
+        let old =
+            "Runberth server cleanup plan:\n  swap: /swapfile\nDry run only. Use --execute after review.";
+        assert_eq!(cleanup_fingerprint(old), Ok(None));
+        let fingerprint = "a".repeat(64);
+        let new = format!("{old}\nPlan fingerprint: {fingerprint}");
+        assert_eq!(cleanup_fingerprint(&new), Ok(Some(fingerprint.as_str())));
+        assert!(cleanup_fingerprint(&format!("{old}\nPlan fingerprint: xyz")).is_err());
     }
 
     #[test]
