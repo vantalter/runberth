@@ -187,16 +187,17 @@ static NSTabViewItem *pane(NSString *title, NSImage *image, NSView *content) {
     NSView *view = [[NSView alloc] init];
     content.translatesAutoresizingMaskIntoConstraints = NO;
     [view addSubview:content];
-    // Centred at the top. The window takes each tab's height as it shows,
-    // growing or shrinking smoothly; the bottom margin gives way meanwhile,
-    // below the window's own size, so a taller tab never makes the window
-    // jump to its height before the animation does.
+    // Centred at the top. The window takes each tab's size as it shows,
+    // growing or shrinking smoothly; the margins give way meanwhile, below
+    // the window's own size, so a larger tab never makes the window jump to
+    // its size before the animation does.
+    NSLayoutConstraint *leading = [content.leadingAnchor constraintGreaterThanOrEqualToAnchor:view.leadingAnchor constant:30];
     NSLayoutConstraint *bottom = [content.bottomAnchor constraintLessThanOrEqualToAnchor:view.bottomAnchor constant:-20];
-    bottom.priority = NSLayoutPriorityWindowSizeStayPut - 10;
+    leading.priority = bottom.priority = NSLayoutPriorityWindowSizeStayPut - 10;
     [NSLayoutConstraint activateConstraints:@[
         [content.topAnchor constraintEqualToAnchor:view.topAnchor constant:20],
-        [content.leadingAnchor constraintGreaterThanOrEqualToAnchor:view.leadingAnchor constant:30],
         [content.centerXAnchor constraintEqualToAnchor:view.centerXAnchor],
+        leading,
         bottom,
     ]];
     controller.view = view;
@@ -1785,28 +1786,23 @@ static NSString *const CommandLinePath = @"/usr/local/bin/runberth";
     sender.image = symbol(self.connectionDetails.hidden ? @"chevron.right" : @"chevron.down", nil);
     [self fitWindowToTab:YES];
 }
-/* The window fits the chosen tab: as wide as the widest tab, so switching
- * never moves it sideways, and as tall as this one. Called again when the
- * Server tab's content changes height, as its error details open or close.
- * Animated, the window grows or shrinks smoothly, keeping its top edge. */
+/* The window fits the chosen tab, its width and its height. Called again
+ * when the Server tab's content changes height, as its error details open
+ * or close. Animated, the window grows or shrinks smoothly, keeping its top
+ * edge and its centre, so the toolbar's tabs stay where they were. */
 - (void)fitWindowToTab:(BOOL)animate {
     NSTabViewController *tabs = (NSTabViewController *)self.window.contentViewController;
     if (![tabs isKindOfClass:NSTabViewController.class] || tabs.tabViewItems.count == 0)
         return;
-    NSInteger selected = MAX(tabs.selectedTabViewItemIndex, 0);
-    NSSize size = NSZeroSize;
-    for (NSTabViewItem *item in tabs.tabViewItems) {
-        // Measured from each tab's content, as its view keeps the size it
-        // was last given.
-        NSView *content = item.viewController.view.subviews.firstObject;
-        [content layoutSubtreeIfNeeded];
-        NSSize fitting = content.fittingSize;
-        size.width = MAX(size.width, ceil(fitting.width) + 60);
-        // In steps of 4 points: a tab's text measures a point taller once
-        // it has been on screen, which must not move the window.
-        if (item == tabs.tabViewItems[selected])
-            size.height = ceil(fitting.height / 4) * 4 + 40;
-    }
+    NSTabViewItem *item = tabs.tabViewItems[MAX(tabs.selectedTabViewItemIndex, 0)];
+    // Measured from the tab's content, as its view keeps the size it was
+    // last given.
+    NSView *tab = item.viewController.view.subviews.firstObject;
+    [tab layoutSubtreeIfNeeded];
+    NSSize fitting = tab.fittingSize;
+    // In steps of 4 points: a tab's text measures a point larger once it
+    // has been on screen, which must not move the window.
+    NSSize size = NSMakeSize(ceil(fitting.width / 4) * 4 + 60, ceil(fitting.height / 4) * 4 + 40);
     NSRect frame = self.window.frame;
     NSRect content = [self.window contentRectForFrameRect:frame];
     if (fabs(NSWidth(content) - size.width) < 0.5 && fabs(NSHeight(content) - size.height) < 0.5)
@@ -1814,7 +1810,7 @@ static NSString *const CommandLinePath = @"/usr/local/bin/runberth";
     content.size = size;
     NSRect fitted = [self.window frameRectForContentRect:content];
     fitted.origin.y = NSMaxY(frame) - NSHeight(fitted);
-    fitted.origin.x = NSMinX(frame);
+    fitted.origin.x = round(NSMidX(frame) - NSWidth(fitted) / 2);
     if (!animate || !self.window.visible || NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion) {
         [self.window setFrame:fitted display:YES animate:NO];
         return;

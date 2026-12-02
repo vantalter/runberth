@@ -34,22 +34,26 @@ int main(void) {
             [subject refreshServer];
             if (subject.installButton.enabled || subject.cleanupButton.enabled)
                 return 3;
-            // Each tab sets the window's height; the width and top edge stay.
+            // Each tab sets the window's size; its top edge and centre stay.
             // The window is not visible here, so the resize is immediate.
             NSTabViewController *tabs = (NSTabViewController *)subject.window.contentViewController;
             NSRect server = subject.window.frame;
-            NSMutableSet *heights = [NSMutableSet set];
+            NSMutableSet *widths = [NSMutableSet set], *heights = [NSMutableSet set];
+            NSMutableArray *sizes = [NSMutableArray array];
             for (NSInteger index = 0; index < (NSInteger)tabs.tabViewItems.count; index++) {
                 tabs.selectedTabViewItemIndex = index;
                 NSRect frame = subject.window.frame;
-                if (fabs(NSWidth(frame) - NSWidth(server)) > 0.5 || fabs(NSMaxY(frame) - NSMaxY(server)) > 0.5)
+                if (fabs(NSMidX(frame) - NSMidX(server)) > 1 || fabs(NSMaxY(frame) - NSMaxY(server)) > 0.5)
                     return 4;
+                [widths addObject:@(NSWidth(frame))];
                 [heights addObject:@(NSHeight(frame))];
+                [sizes addObject:[NSString stringWithFormat:@"%@ %.0f×%.0f", tabs.tabViewItems[index].label,
+                                  NSWidth(frame), NSHeight(frame)]];
             }
             tabs.selectedTabViewItemIndex = 0;
-            if (heights.count < 2 || fabs(NSHeight(subject.window.frame) - NSHeight(server)) > 0.5)
+            if (widths.count < 2 || heights.count < 2 || !NSEqualSizes(subject.window.frame.size, server.size))
                 return 5;
-            printf("Tab heights: %s\n", [[heights.allObjects valueForKey:@"description"] componentsJoinedByString:@", "].UTF8String);
+            printf("Tab sizes: %s\n", [sizes componentsJoinedByString:@", "].UTF8String);
             puts("Settings construction, status transitions, disclosure, and tab sizes passed");
             return 0;
         } @catch (NSException *exception) {
