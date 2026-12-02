@@ -2,13 +2,16 @@
 //! the action behind each item's id.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+static NEXT_ID: AtomicU32 = AtomicU32::new(1);
 
 use serde_json::{Value, json};
 
 use crate::activity::Activity;
 use crate::github::{Job, Run};
 use crate::runs::{epoch, failed, mark, outcome, short, span};
-use crate::server::{Runner, Status};
+use crate::server::{Fault, Runner, Status};
 use crate::updates;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -31,7 +34,7 @@ pub enum Action {
     /// Open an activity's whole output in the text editor.
     ShowOutput(u64),
     /// macOS: the Activity window, with the work's steps and its output.
-    ShowActivity(u64),
+    ShowActivity,
     Quit,
 }
 
@@ -46,9 +49,10 @@ pub struct RepoView {
 
 #[derive(Clone)]
 pub struct View {
+    pub server_target: Option<crate::config::Server>,
     /// "user@host", or None until the settings name a server.
     pub server_name: Option<String>,
-    pub server: Option<Result<Status, String>>,
+    pub server: Option<Result<Status, Fault>>,
     pub repos: Vec<RepoView>,
     pub errors: Vec<String>,
     /// Why job results cannot be read: no token, or one GitHub rejects.
@@ -71,16 +75,27 @@ pub struct View {
 #[derive(Default)]
 struct Builder {
     actions: HashMap<u32, Action>,
-    next: u32,
 }
 
 impl Builder {
     fn id(&mut self) -> u32 {
-        self.next += 1;
-        self.next
+        // Native menus update asynchronously. Never let an old click name a
+        // different action; stale IDs are absent from the current action map.
+        // A compare-and-swap loop, as fetch_update is deprecated on newer
+        // Rust and its replacement, try_update, is missing from 1.87.
+        let mut id = NEXT_ID.load(Ordering::Relaxed);
+        loop {
+            assert!(id < i32::MAX as u32, "menu IDs exhausted");
+            match NEXT_ID.compare_exchange_weak(id, id + 1, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(previous) => return previous,
+                Err(current) => id = current,
+            }
+        }
     }
+    /// A line that says something rather than does something: drawn as
+    /// readable text on macOS, not as a greyed-out command.
     fn info(&mut self, label: impl Into<String>) -> Value {
-        json!({"id": self.id(), "label": label.into(), "enabled": false})
+        json!({"id": self.id(), "label": label.into(), "enabled": false, "info": true})
     }
     fn item(&mut self, label: impl Into<String>, action: Action) -> Value {
         let id = self.id();
@@ -162,9 +177,17 @@ fn repo_item(
             format!("{} {name} — {}", mark(latest), run_label_short(latest, now))
         }
     };
+    let incomplete = server.is_some() && view.runner.as_ref().is_some_and(|runner| !runner.ready);
+    let label = if incomplete {
+        format!("{name} — connection incomplete")
+    } else {
+        label
+    };
     let mut status = Vec::new();
     if server.is_none() {
         status.push("Server unreachable — runner state unknown".to_owned());
+    } else if incomplete {
+        status.push("Runner setup did not finish".to_owned());
     } else if let Some(holder) = holder {
         status.push(format!(
             "Running on the server for {}",
@@ -196,6 +219,9 @@ fn repo_item(
     if let Some(verb) = operation {
         items.push(builder.info(format!("{verb}…")));
         return builder.submenu(format!("{name} — {}…", verb.to_lowercase()), items);
+    }
+    if incomplete {
+        items.push(builder.item("Finish Connection", Action::Connect(view.repo.clone())));
     }
     // A second item to choose confirms it: disconnecting cannot be undone.
     let confirm = vec![
@@ -309,17 +335,16 @@ pub fn build(view: &View) -> (Value, HashMap<u32, Action>) {
         for line in activity.menu_lines(view.now) {
             items.push(builder.info(short_line(&line)));
         }
-        // Its steps and everything it printed, not only its latest line;
-        // Linux, with no Activity window, opens the output.
-        if activity.has_output() {
-            items.push(if cfg!(target_os = "macos") {
-                builder.item("Show Details…", Action::ShowActivity(activity.id))
-            } else {
-                builder.item("Show Output", Action::ShowOutput(activity.id))
-            });
+        // Linux, with no Activity window, opens each one's output.
+        if !SETTINGS_WINDOW && activity.has_output() {
+            items.push(builder.item("Show Output", Action::ShowOutput(activity.id)));
         }
     }
     if !view.activities.is_empty() {
+        // On macOS, under the work: its steps and everything it printed.
+        if SETTINGS_WINDOW {
+            items.push(builder.item("Show Activity…", Action::ShowActivity));
+        }
         items.push(builder.separator());
     }
     match (&view.server_name, &view.server) {
@@ -356,19 +381,27 @@ pub fn build(view: &View) -> (Value, HashMap<u32, Action>) {
             };
             items.push(builder.info(format!("{mode} · {lock}")));
         }
-        (Some(name), Some(Err(error))) if view.removed || error == crate::server::NOT_INSTALLED => {
+        // Just cleaned up, or answering without Runberth: reachable, and
+        // ready for an install.
+        (Some(name), Some(Err(fault))) if view.removed || *fault == Fault::NotInstalled => {
             let state = if view.removed {
                 "Runberth removed"
             } else {
-                "Runberth not installed"
+                "connected · Runberth not installed"
             };
             items.push(builder.info(format!("{name} — {state}")));
             // Installing asks for options: Settings has them, and Linux,
             // without a Settings window, has the command.
             items.push(builder.info(INSTALL_HINT));
         }
-        (Some(name), Some(Err(error))) => {
+        (Some(_), Some(Err(Fault::NotInstalled))) => unreachable!("handled with a removed server"),
+        (Some(name), Some(Err(Fault::Unreachable(error)))) => {
             items.push(builder.info(format!("{name} — unreachable")));
+            items.push(builder.info(error.clone()));
+        }
+        // It answered and has Runberth, but its status could not be read.
+        (Some(name), Some(Err(Fault::Unavailable(error)))) => {
+            items.push(builder.info(format!("{name} — Runberth status unavailable")));
             items.push(builder.info(error.clone()));
             // `runberth update` fixes both: it installs this version and the rule.
             if error.contains("too old") || error.contains("sudoers rule") {
@@ -382,8 +415,7 @@ pub fn build(view: &View) -> (Value, HashMap<u32, Action>) {
     }
     // A server without Runberth has no repositories section, not even an
     // empty one.
-    let missing =
-        view.removed || matches!(&view.server, Some(Err(error)) if error == crate::server::NOT_INSTALLED);
+    let missing = view.removed || matches!(&view.server, Some(Err(Fault::NotInstalled)));
     if !(missing && view.repos.is_empty()) {
         items.push(builder.separator());
     }
@@ -406,6 +438,11 @@ pub fn build(view: &View) -> (Value, HashMap<u32, Action>) {
         items.push(connect_item(&mut builder, view));
     }
     items.push(builder.separator());
+    // Always there on macOS, with or without a server: above with recent
+    // work, or here, opening the latest result or saying there is none.
+    if SETTINGS_WINDOW && view.activities.is_empty() {
+        items.push(builder.item("Show Activity…", Action::ShowActivity));
+    }
     items.push(builder.item("Refresh Now", Action::Refresh));
     // Linux opens settings.json itself; macOS has a Settings window.
     let settings = if cfg!(target_os = "linux") {
@@ -490,8 +527,11 @@ fn finish(builder: Builder, view: &View, items: Vec<Value>) -> (Value, HashMap<u
     let tooltip = match icon {
         "attention" => "Runberth — job results need a working GitHub token".to_owned(),
         "offline" if view.removed => "Runberth — removed from the server".to_owned(),
-        "offline" if matches!(&view.server, Some(Err(error)) if error == crate::server::NOT_INSTALLED) => {
+        "offline" if matches!(&view.server, Some(Err(Fault::NotInstalled))) => {
             "Runberth — not installed on the server".to_owned()
+        }
+        "offline" if matches!(&view.server, Some(Err(Fault::Unavailable(_)))) => {
+            "Runberth — server status unavailable".to_owned()
         }
         "offline" => "Runberth — server unreachable".to_owned(),
         "running" if view.activities.iter().any(Activity::running) => {
@@ -546,8 +586,9 @@ mod tests {
         }
     }
 
-    fn view(server: Option<Result<Status, String>>, runs: Vec<Run>) -> View {
+    fn view(server: Option<Result<Status, Fault>>, runs: Vec<Run>) -> View {
         View {
+            server_target: None,
             server_name: Some("ubuntu@192.0.2.1".into()),
             server,
             repos: vec![RepoView {
@@ -555,6 +596,7 @@ mod tests {
                 runner: Some(Runner {
                     repo: "o/r".into(),
                     service: "inactive".into(),
+                    ready: true,
                     waiting: true,
                     manifest_sha: None,
                 }),
@@ -580,6 +622,17 @@ mod tests {
             .iter()
             .map(|item| item["label"].as_str().unwrap_or("---").to_owned())
             .collect()
+    }
+
+    #[test]
+    fn stale_menu_ids_cannot_resolve_to_new_actions() {
+        let mut old = Builder::default();
+        let item = old.item("Disconnect first", Action::Disconnect("o/first".into()));
+        let stale = item["id"].as_u64().unwrap() as u32;
+        let mut new = Builder::default();
+        new.item("Disconnect second", Action::Disconnect("o/second".into()));
+        assert!(!new.actions.contains_key(&stale));
+        assert_eq!(old.actions[&stale], Action::Disconnect("o/first".into()));
     }
 
     #[test]
@@ -696,6 +749,18 @@ mod tests {
     }
 
     #[test]
+    fn incomplete_connection_can_be_retried_from_its_repository() {
+        let mut pending = view(Some(Ok(status(vec![]))), vec![]);
+        pending.repos[0].runner.as_mut().unwrap().ready = false;
+        let (menu, actions) = build(&pending);
+        let repo = find(&menu["items"], "r — connection incomplete");
+        let retry = find(&repo["children"], "Finish Connection");
+        let id = retry["id"].as_u64().unwrap() as u32;
+        assert_eq!(actions[&id], Action::Connect("o/r".into()));
+        assert!(labels(&repo["children"]).contains(&"Runner setup did not finish".to_owned()));
+    }
+
+    #[test]
     fn activities_show_at_the_top_and_mark_their_repositories() {
         let mut busy = view(Some(Ok(status(vec![]))), vec![]);
         let activity = |id: u64, repo: &str, verb: &str, title: &str, step: &str| Activity {
@@ -706,10 +771,11 @@ mod tests {
             started: busy.now - 42,
             finished: None,
             ok: false,
+            notice: false,
             result: String::new(),
             repo: Some(repo.into()),
             verb: verb.into(),
-            output: vec![],
+            output: Default::default(),
             progress: None,
             target: String::new(),
             heard: None,
@@ -726,16 +792,27 @@ mod tests {
         ];
         let (menu, _) = build(&busy);
         let top = labels(&menu["items"]);
-        // Above everything, with the server's latest step.
+        // Above everything, with the server's latest step, and on macOS one
+        // way into the Activity window.
         assert_eq!(
-            top[0..4],
+            top[0..3],
             [
                 "Disconnecting r… 0:42",
                 "Connecting new… 0:42",
                 "Installing runner dependencies: libicu74",
-                "---"
             ]
         );
+        let after = if SETTINGS_WINDOW { 4 } else { 3 };
+        assert_eq!(top[after], "---");
+        if SETTINGS_WINDOW {
+            assert_eq!(top[3], "Show Activity…");
+        }
+        assert_eq!(
+            top.iter().filter(|label| *label == "Show Activity…").count(),
+            usize::from(SETTINGS_WINDOW)
+        );
+        // Information reads as information, not as a command turned off.
+        assert_eq!(menu["items"][0]["info"], true);
         assert_eq!(menu["icon"], "running");
         assert_eq!(menu["tooltip"], "Runberth — Disconnecting r, Connecting new");
         let repo = find(&menu["items"], "r — disconnecting…");
@@ -755,9 +832,9 @@ mod tests {
     #[test]
     fn an_old_server_offers_an_update() {
         let (menu, actions) = build(&view(
-            Some(Err(
-                "The server's Runberth is too old for this app; update it".into()
-            )),
+            Some(Err(Fault::Unavailable(
+                "The server's Runberth is too old for this app; update it".into(),
+            ))),
             vec![],
         ));
         let id = find(&menu["items"], "Update Server…")["id"].as_u64().unwrap() as u32;
@@ -806,7 +883,7 @@ mod tests {
     #[test]
     fn repositories_stay_listed_without_server_actions_while_it_is_unreachable() {
         let down = view(
-            Some(Err("192.0.2.1: Connection timed out".into())),
+            Some(Err(Fault::Unreachable("192.0.2.1: Connection timed out".into()))),
             vec![run(1, "completed", Some("success"))],
         );
         let (menu, actions) = build(&down);
@@ -838,7 +915,7 @@ mod tests {
 
     #[test]
     fn long_steps_are_cut_and_results_stay_after_the_work() {
-        let mut cleaning = view(Some(Err(crate::server::NOT_INSTALLED.into())), vec![]);
+        let mut cleaning = view(Some(Err(Fault::NotInstalled)), vec![]);
         cleaning.activities = vec![Activity {
             id: 1,
             key: "cleanup".into(),
@@ -847,10 +924,11 @@ mod tests {
             started: cleaning.now - 5,
             finished: None,
             ok: false,
+            notice: false,
             result: String::new(),
             repo: None,
             verb: String::new(),
-            output: vec![],
+            output: Default::default(),
             progress: None,
             target: String::new(),
             heard: None,
@@ -877,7 +955,10 @@ mod tests {
 
     #[test]
     fn a_cleaned_up_server_says_so_instead_of_unreachable() {
-        let mut removed = view(Some(Err("sudo: a password is required".into())), vec![]);
+        let mut removed = view(
+            Some(Err(Fault::Unavailable("sudo: a password is required".into()))),
+            vec![],
+        );
         removed.removed = true;
         removed.repos.clear();
         let (menu, actions) = build(&removed);
@@ -890,24 +971,52 @@ mod tests {
         assert!(!actions.values().any(|action| *action == Action::UpdateServer));
         assert_eq!(menu["icon"], "offline");
         assert_eq!(menu["tooltip"], "Runberth — removed from the server");
-        assert_eq!(labels(&menu["items"])[2..4], ["---", "Refresh Now"]);
+        let next = if SETTINGS_WINDOW {
+            "Show Activity…"
+        } else {
+            "Refresh Now"
+        };
+        assert_eq!(labels(&menu["items"])[2..4], ["---", next]);
     }
 
     #[test]
     fn a_server_without_runberth_offers_to_install_it() {
-        let mut fresh = view(Some(Err(crate::server::NOT_INSTALLED.into())), vec![]);
+        let mut fresh = view(Some(Err(Fault::NotInstalled)), vec![]);
         fresh.repos.clear();
         let (menu, _) = build(&fresh);
         assert_eq!(
             labels(&menu["items"])[0..3],
-            ["ubuntu@192.0.2.1 — Runberth not installed", INSTALL_HINT, "---"]
+            [
+                "ubuntu@192.0.2.1 — connected · Runberth not installed",
+                INSTALL_HINT,
+                "---"
+            ]
         );
         assert_eq!(menu["tooltip"], "Runberth — not installed on the server");
     }
 
     #[test]
+    fn a_server_whose_status_cannot_be_read_is_not_called_unreachable() {
+        let (menu, _) = build(&view(
+            Some(Err(Fault::Unavailable("sudo: a password is required".into()))),
+            vec![],
+        ));
+        assert_eq!(
+            labels(&menu["items"])[0..2],
+            [
+                "ubuntu@192.0.2.1 — Runberth status unavailable",
+                "sudo: a password is required"
+            ]
+        );
+        assert_eq!(menu["tooltip"], "Runberth — server status unavailable");
+    }
+
+    #[test]
     fn unreachable_and_unset_servers_are_explained() {
-        let (menu, _) = build(&view(Some(Err("192.0.2.1: Connection timed out".into())), vec![]));
+        let (menu, _) = build(&view(
+            Some(Err(Fault::Unreachable("192.0.2.1: Connection timed out".into()))),
+            vec![],
+        ));
         assert_eq!(menu["icon"], "offline");
         let top = labels(&menu["items"]);
         assert_eq!(

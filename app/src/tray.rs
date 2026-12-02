@@ -4,14 +4,14 @@
 //! the UI loop, the tray icon, its menu, and notifications.
 
 use crate::{
-    activity, cli, config, github, install, login, menu, native, report, runs, server, settings, token,
+    activity, cli, config, github, install, login, menu, native, plan, report, runs, server, settings, token,
     updates,
 };
 use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_int};
 use std::io::Write;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -21,6 +21,14 @@ use serde_json::json;
 
 enum Wake {
     Refresh,
+    SyncFinished {
+        server: Box<config::Server>,
+        repo: String,
+        sha: String,
+        /// Whether to try this manifest again on a later refresh: not after
+        /// a clean failure, which would only fail and notify again.
+        retry: bool,
+    },
     /// The menu is opening: refresh unless the last refresh is recent.
     MenuOpened,
     CheckUpdates,
@@ -47,16 +55,54 @@ fn report_problem() {
 }
 
 /// The action behind each item of the menu on screen.
-static ACTIONS: Mutex<Option<HashMap<u32, Action>>> = Mutex::new(None);
+static ACTIONS: Mutex<Option<MenuActions>> = Mutex::new(None);
+struct MenuActions {
+    server: Option<config::Server>,
+    actions: HashMap<u32, Action>,
+}
+
+fn menu_config(expected: Option<&config::Server>, current: config::Config) -> Result<config::Config, String> {
+    if expected.is_none() || expected != current.server() {
+        return Err("Server settings changed; refresh the menu before trying again".into());
+    }
+    Ok(current)
+}
+
+fn perform_menu(action: Action, server: Option<config::Server>) {
+    let remote = matches!(
+        action,
+        Action::Connect(_) | Action::Disconnect(_) | Action::Logs(_) | Action::UpdateServer
+    );
+    let config = if remote {
+        match config::load(&config::settings_path()).and_then(|current| menu_config(server.as_ref(), current))
+        {
+            Ok(config) => Some(config),
+            Err(error) => {
+                activity::record("menu", "Server action cancelled", false, &error);
+                wake(Wake::Refresh);
+                return;
+            }
+        }
+    } else {
+        None
+    };
+    perform_on(action, config);
+}
+
 static WAKE: OnceLock<Mutex<Sender<Wake>>> = OnceLock::new();
 static LOGIN: AtomicI32 = AtomicI32::new(-1);
 static SPARKLE: AtomicBool = AtomicBool::new(false);
 /// Whether the server in the settings has Runberth: 1 yes, 0 no, -1 not
 /// known, as while it does not answer. Settings enables Install with it.
 static INSTALLED: AtomicI32 = AtomicI32::new(-1);
-/// An install handed to Terminal, because sudo asked for a password: it
-/// ends once the server has Runberth.
-static INSTALLING_IN_TERMINAL: Mutex<Option<(activity::Handle, Change)>> = Mutex::new(None);
+/// The server's state as Settings' Server tab last heard it, sent again
+/// only when it changes.
+static SERVER_REQUEST: AtomicU64 = AtomicU64::new(0);
+static SERVER_STATE: Mutex<Option<serde_json::Value>> = Mutex::new(None);
+/// The exact server tested by the latest connection test.
+static TESTED_SERVER: Mutex<Option<(u64, config::Server)>> = Mutex::new(None);
+/// The form as last loaded or saved while Settings is open.
+static SETTINGS_BASE: Mutex<Option<serde_json::Value>> = Mutex::new(None);
 
 /// What `runberth install` or `update` does to the server, in the words its
 /// activity and notification use.
@@ -95,19 +141,14 @@ impl Change {
             Self::Update => "Couldn't update Runberth",
         }
     }
-
-    /// Whether the server shows that a change made in Terminal is done:
-    /// it has Runberth, and after an update, this app's version.
-    fn done_on(self, status: &server::Status) -> bool {
-        match self {
-            Self::Install => true,
-            Self::Update => status.version == env!("CARGO_PKG_VERSION"),
-        }
-    }
 }
 /// The server a cleanup removed Runberth from, until it answers again: its
 /// failing status then means "removed", not "unreachable".
 static REMOVED: Mutex<Option<config::Server>> = Mutex::new(None);
+/// The cleanup plan last shown for confirmation, and the server it came
+/// from: confirming removes only that plan from that server, and only if
+/// the server still reports it when asked again.
+static PREVIEWED: Mutex<Option<(config::Server, Vec<String>)>> = Mutex::new(None);
 /// Set when the repositories to connect should be listed again.
 static LIST_AGAIN: AtomicBool = AtomicBool::new(false);
 
@@ -152,6 +193,10 @@ fn open_settings_file() {
 }
 
 fn perform(action: Action) {
+    perform_on(action, None);
+}
+
+fn perform_on(action: Action, config: Option<config::Config>) {
     match action {
         Action::Open(url) => open(&url),
         Action::Refresh => wake(Wake::Refresh),
@@ -162,13 +207,15 @@ fn perform(action: Action) {
         }
         Action::CheckUpdates if SPARKLE.load(Ordering::Relaxed) => unsafe { native::native_check_updates() },
         Action::CheckUpdates => wake(Wake::CheckUpdates),
-        Action::Connect(repo) => start_operation("connect", repo),
-        Action::Logs(repo) => show_logs(repo),
-        Action::UpdateServer => in_background(|| install_in_app(&["update".to_owned()])),
+        Action::Connect(repo) => start_operation("connect", repo, config),
+        Action::Logs(repo) => show_logs(repo, config),
+        Action::UpdateServer => in_background(move || {
+            install_in_app(&["update".to_owned()], config.and_then(|c| c.server().cloned()))
+        }),
         Action::Report => report_problem(),
         Action::ShowOutput(id) => show_output(id),
-        Action::ShowActivity(id) => native::show_activity(id),
-        Action::Disconnect(repo) => start_operation("disconnect", repo),
+        Action::ShowActivity => native::show_activity(0),
+        Action::Disconnect(repo) => start_operation("disconnect", repo, config),
         // Quitting mid-install or mid-cleanup could leave the server half
         // done, so macOS asks first; Linux has no dialog to ask with.
         Action::Quit if cfg!(target_os = "macos") && activity::any_running() => {
@@ -198,6 +245,7 @@ pub unsafe extern "C" fn runberth_app_event(kind: *const c_char, value: *const c
     match kind.as_str() {
         "ready" => {
             activity::on_change(activities_changed);
+            report_unfinished();
             LOGIN.store(login::state(), Ordering::Relaxed);
             SPARKLE.store(unsafe { native::native_has_updater() } != 0, Ordering::Relaxed);
             if let Ok(config) = config::load(&config::settings_path()) {
@@ -213,12 +261,13 @@ pub unsafe extern "C" fn runberth_app_event(kind: *const c_char, value: *const c
             }
         }
         "click" => {
-            let action = value
-                .parse()
-                .ok()
-                .and_then(|id: u32| ACTIONS.lock().ok()?.as_ref()?.get(&id).cloned());
-            if let Some(action) = action {
-                perform(action);
+            let action = value.parse().ok().and_then(|id: u32| {
+                let actions = ACTIONS.lock().ok()?;
+                let actions = actions.as_ref()?;
+                Some((actions.actions.get(&id)?.clone(), actions.server.clone()))
+            });
+            if let Some((action, server)) = action {
+                perform_menu(action, server);
             }
         }
         "menu-opened" => wake(Wake::MenuOpened),
@@ -228,6 +277,11 @@ pub unsafe extern "C" fn runberth_app_event(kind: *const c_char, value: *const c
         "quit-now" => quit(),
         "open-settings" => show_settings(),
         "settings-change" => change_settings(&value),
+        "settings-closed" => {
+            if let Ok(mut base) = SETTINGS_BASE.lock() {
+                *base = None;
+            }
+        }
         "settings-test" => test_connection(),
         "token-save" => in_background(move || {
             let result = token::store(&value);
@@ -248,32 +302,77 @@ pub unsafe extern "C" fn runberth_app_event(kind: *const c_char, value: *const c
                 );
             }
         }
+        // Settings' Update Server…, as the menu's.
+        "update-server" => {
+            let target = settings_target(&value);
+            in_background(move || match target {
+                Ok(target) => install_in_app(&["update".to_owned()], Some(target)),
+                Err(error) => activity::record("install-cancelled", "Server update cancelled", false, &error),
+            });
+        }
         "install-server" => match install_arguments(&value) {
-            Ok(args) => in_background(move || install_in_app(&args)),
+            Ok(args) => {
+                let target = serde_json::from_str::<serde_json::Value>(&value)
+                    .map_err(|_| "Unexpected install options".to_owned())
+                    .and_then(|choice| settings_target(choice["connection"].as_str().unwrap_or_default()));
+                in_background(move || match target {
+                    Ok(target) => install_in_app(&args, Some(target)),
+                    Err(error) => {
+                        activity::record("install-cancelled", "Server install cancelled", false, &error)
+                    }
+                });
+            }
             Err(error) => native::settings_status(
                 &json!({"install": error, "install_ok": false, "install_done": true}).to_string(),
             ),
         },
         "cleanup-preview" => {
-            let Some(activity) = activity::begin("cleanup", "Reading the cleanup plan") else {
+            // Only reads, so not a change to the server; its own key.
+            let Some(activity) = activity::begin("cleanup-plan", "Reading the cleanup plan") else {
                 return;
             };
-            in_background(move || match run_on_server(&["cleanup"], false) {
+            in_background(move || match read_plan() {
                 // The plan leads to a question, not a result.
-                Ok(plan) => {
+                Ok((config, plan)) => {
                     activity.dismiss();
-                    native::settings_status(
-                        &json!({"cleanup_plan": String::from_utf8_lossy(&plan).trim_end()}).to_string(),
-                    );
+                    let server = config.server().expect("validated server");
+                    show_plan(server, &plan, false);
+                    activity::clear_uncertain("cleanup", &server.identity());
                 }
-                Err(error) => activity.finish(false, &format!("Couldn't read the cleanup plan: {error}")),
+                Err(error) => {
+                    // Said where the button was clicked, not only in the
+                    // menu: an older server needs updating first.
+                    native::settings_status(&json!({"cleanup_error": error}).to_string());
+                    activity.finish(false, &format!("Couldn't read the cleanup plan: {error}"));
+                }
             });
         }
         "cleanup-execute" => {
             let Some(activity) = activity::begin("cleanup", "Removing Runberth from the server") else {
                 return;
             };
-            in_background(move || cleanup_server(activity));
+            in_background(move || {
+                // Asked again just before: what was confirmed must still be
+                // what the server would remove, from the same server.
+                let confirmed = PREVIEWED.lock().ok().and_then(|mut previewed| previewed.take());
+                match (read_plan(), confirmed) {
+                    (Ok((config, plan)), Some((was, resources)))
+                        if cleanup_matches(&config, &plan, &was, &resources) =>
+                    {
+                        match activity.set_target(config.server().expect("validated server")) {
+                            Ok(()) => cleanup_server(activity, &config, &plan),
+                            Err(error) => activity.finish(false, &error),
+                        }
+                    }
+                    (Ok((config, plan)), _) => {
+                        activity.dismiss();
+                        show_plan(config.server().expect("validated server"), &plan, true);
+                    }
+                    (Err(error), _) => {
+                        activity.finish(false, &format!("Couldn't check the cleanup plan again: {error}"));
+                    }
+                }
+            });
         }
         "settings-file" => open_settings_file(),
         "login-toggle" => {
@@ -343,14 +442,20 @@ const TAIL: usize = 300;
 
 fn activity_lines() -> Vec<serde_json::Value> {
     let now = runs::now();
+    let current = config::load(&config::settings_path())
+        .ok()
+        .and_then(|c| c.server().cloned());
+    let tested = TESTED_SERVER.lock().ok().and_then(|tested| tested.clone());
     activity::current()
         .iter()
         .map(|activity| {
             json!({
                 "id": activity.id,
+                "test_current": test_matches(activity.id, tested.as_ref(), current.as_ref()),
                 "key": activity.key,
                 "running": activity.running(),
                 "ok": activity.ok,
+                "notice": activity.notice,
                 "line": activity.line(now),
                 "output": activity.has_output(),
                 "progress": activity.progress.map(|(number, total)| [number, total]),
@@ -364,7 +469,12 @@ fn activity_lines() -> Vec<serde_json::Value> {
                 "target": activity.target,
                 "heard": activity.heard,
                 // Its latest output, which the card's details show.
-                "tail": activity.output[activity.output.len().saturating_sub(TAIL)..].join("\n"),
+                "tail": activity
+                    .output
+                    .range(activity.output.len().saturating_sub(TAIL)..)
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+                    .join("\n"),
             })
         })
         .collect()
@@ -372,16 +482,28 @@ fn activity_lines() -> Vec<serde_json::Value> {
 
 /// Connects or disconnects a repository in the background, as `runberth
 /// connect` and `disconnect` do, as an activity with the server's steps.
-fn start_operation(command: &'static str, repo: String) {
+fn start_operation(command: &'static str, repo: String, config: Option<config::Config>) {
     let name = runs::short(&repo).to_owned();
     let (verb, title) = if command == "connect" {
         ("Connecting", format!("Connecting {name}"))
     } else {
         ("Disconnecting", format!("Disconnecting {name}"))
     };
+    let config = match config.map_or_else(|| config::load(&config::settings_path()), Ok) {
+        Ok(config) => config,
+        Err(error) => {
+            activity::record("config", &title, false, &error);
+            return;
+        }
+    };
     let Some(activity) = activity::begin_for(&format!("repo:{repo}"), &title, Some(&repo), verb) else {
         return;
     };
+    if let Some(server) = config.server() {
+        if let Err(error) = activity.set_target(server) {
+            return activity.finish(false, &error);
+        }
+    }
     // You started it, and it takes a minute or more: say so.
     let body = if command == "connect" {
         "This takes a minute or so; the menu shows each step"
@@ -390,7 +512,8 @@ fn start_operation(command: &'static str, repo: String) {
     };
     announce(News::Started, &title, body, &format!("https://github.com/{repo}"));
     in_background(move || {
-        let result = run_operation(command, &repo, &activity);
+        let result = run_operation(&config, command, &repo, &activity);
+        let uncertain = result.as_ref().err().is_some_and(|(_, _, uncertain)| *uncertain);
         let (ok, result_line, body) = match (&result, command) {
             (Ok(()), "connect") => (
                 true,
@@ -402,12 +525,12 @@ fn start_operation(command: &'static str, repo: String) {
                 format!("Disconnected {name}"),
                 "Its runner is removed from the server and GitHub".to_owned(),
             ),
-            (Err((error, _)), "connect") => (false, format!("Couldn't connect {name}"), error.clone()),
-            (Err((error, _)), _) => (false, format!("Couldn't disconnect {name}"), error.clone()),
+            (Err((error, _, _)), "connect") => (false, format!("Couldn't connect {name}"), error.clone()),
+            (Err((error, _, _)), _) => (false, format!("Couldn't disconnect {name}"), error.clone()),
         };
         // A missing opt-in file opens GitHub's page to create it.
         let page = match &result {
-            Err((_, Some(page))) => page.clone(),
+            Err((_, Some(page), _)) => page.clone(),
             _ => format!("https://github.com/{repo}/settings/actions/runners"),
         };
         announce(News::ended(ok), &result_line, &body, &page);
@@ -416,21 +539,32 @@ fn start_operation(command: &'static str, repo: String) {
         } else {
             format!("{result_line}: {body}")
         };
-        activity.finish(ok, &shown);
+        if uncertain {
+            if let Some(server) = config.server() {
+                activity::mark_uncertain(
+                    &format!("repo:{command}:{repo}"),
+                    &server.identity(),
+                    &server.label(),
+                );
+            }
+            activity.finish_unverified(&shown);
+        } else {
+            activity.finish(ok, &shown);
+        }
         LIST_AGAIN.store(true, Ordering::Relaxed);
         wake(Wake::Refresh);
     });
 }
 
 /// Whether a repository's manifest changed since the server applied it, and
-/// no sync was tried for this version yet.
+/// no sync is already in flight for this version.
 fn needs_sync(applied: &str, current: &str, tried: Option<&String>) -> bool {
     applied != current && tried.is_none_or(|tried| tried != current)
 }
 
 /// Applies a repository's changed manifest on the server, then says what
 /// changed: the server's "Installed for…", "Removed…", and "Kept…" lines.
-fn start_sync(repo: String) {
+fn start_sync(repo: String, sha: String, config: config::Config) -> bool {
     let name = runs::short(&repo).to_owned();
     let Some(activity) = activity::begin_for(
         &format!("repo:{repo}"),
@@ -438,18 +572,34 @@ fn start_sync(repo: String) {
         Some(&repo),
         "Syncing",
     ) else {
-        return;
+        return false;
     };
+    if let Some(server) = config.server() {
+        if let Err(error) = activity.set_target(server) {
+            activity.finish(false, &error);
+            return false;
+        }
+    }
     in_background(move || {
         let mut output = String::new();
-        let result = stream_on_server(&["sync", &repo], true, |line| {
+        let result = stream_with_config(&config, &["sync", &repo], true, |line| {
             activity.step(line);
             output.push_str(line);
             output.push('\n');
         });
+        // A sync can run again: it applies the manifest as it is. Only a
+        // lost connection leaves its outcome unknown; a clean failure, as a
+        // package that does not exist, is a result to fix in the manifest.
+        let uncertain = result.as_ref().err().is_some_and(|error| error.uncertain);
+        // A busy job lock is a reason to try later; other failures wait
+        // for the manifest to change.
+        let retry = match &result {
+            Ok(()) => false,
+            Err(error) => error.uncertain || error.message.contains("job lock is still held"),
+        };
         let (ok, title, body) = match result {
             Ok(()) => (true, format!("Synced {name}"), sync_summary(&output)),
-            Err(error) => (false, format!("Couldn't sync {name}"), error),
+            Err(error) => (false, format!("Couldn't sync {name}"), error.message),
         };
         announce(
             News::ended(ok),
@@ -458,9 +608,30 @@ fn start_sync(repo: String) {
             &format!("https://github.com/{repo}/blob/HEAD/.github/runberth.json"),
         );
         let first = body.lines().next().unwrap_or_default();
-        activity.finish(ok, &format!("{title}: {first}"));
-        wake(Wake::Refresh);
+        if uncertain {
+            if let Some(server) = config.server() {
+                activity::mark_uncertain(&format!("repo:sync:{repo}"), &server.identity(), &server.label());
+            }
+            activity.finish_unverified(&format!("{title}: {first}"));
+        } else {
+            activity.finish(ok, &format!("{title}: {first}"));
+        }
+        if let Some(server) = config.server() {
+            wake(Wake::SyncFinished {
+                server: Box::new(server.clone()),
+                repo,
+                sha,
+                retry,
+            });
+        }
     });
+    true
+}
+
+fn finish_sync_attempt(synced: &mut HashMap<String, String>, repo: &str, sha: &str) {
+    if synced.get(repo).is_some_and(|recorded| recorded == sha) {
+        synced.remove(repo);
+    }
 }
 
 /// The lines of `runberth sync` that say what changed.
@@ -483,19 +654,25 @@ fn sync_summary(output: &str) -> String {
 
 /// Runs the operation; on failure, the reason and the page that helps.
 fn run_operation(
+    config: &config::Config,
     command: &str,
     repo: &str,
     activity: &activity::Handle,
-) -> Result<(), (String, Option<String>)> {
+) -> Result<(), (String, Option<String>, bool)> {
     if command == "connect" {
-        let config = config::load(&config::settings_path()).map_err(|error| (error, None))?;
-        let token = token::read(&config).map_err(|error| (error, None))?;
+        let token = token::read(config).map_err(|error| (error, None, false))?;
         github::GitHub::new(token)
             .check_manifest(repo)
-            .map_err(|missing| (missing.message, Some(missing.page)))?;
+            .map_err(|missing| (missing.message, Some(missing.page), false))?;
     }
     // Each line the server prints is the operation's latest step.
-    stream_on_server(&[command, repo], true, |line| activity.step(line)).map_err(|error| (error, None))
+    let mut mutating = false;
+    stream_with_config(config, &[command, repo], true, |line| {
+        let threshold = if command == "connect" { 2 } else { 1 };
+        mutating |= activity::numbered(line).is_some_and(|(number, _, _)| number >= threshold);
+        activity.step(line);
+    })
+    .map_err(|error| (error.message, None, error.uncertain || mutating))
 }
 
 /// Passes each non-empty line of `output` to `line`, as it arrives. A
@@ -523,13 +700,30 @@ fn each_line(output: impl std::io::Read, mut line: impl FnMut(&str)) {
     emit(&mut current);
 }
 
-/// Runs `runberth REMOTE...` on the server like run_on_server, passing each
-/// line it prints to `line` as it arrives, for work that takes minutes.
-fn stream_on_server(remote: &[&str], token: bool, mut line: impl FnMut(&str)) -> Result<(), String> {
-    let config = config::load(&config::settings_path())?;
-    let server = config.server().ok_or("No server set")?;
-    let token = if token { Some(token::read(&config)?) } else { None };
-    let mut child = server::command(server, remote, false)?
+struct StreamFailure {
+    message: String,
+    /// SSH or the local stream ended without proving the remote command ended.
+    uncertain: bool,
+}
+
+fn stream_with_config(
+    config: &config::Config,
+    remote: &[&str],
+    token: bool,
+    mut line: impl FnMut(&str),
+) -> Result<(), StreamFailure> {
+    let before = |message| StreamFailure {
+        message,
+        uncertain: false,
+    };
+    let server = config.server().ok_or_else(|| before("No server set".into()))?;
+    let token = if token {
+        Some(token::read(config).map_err(before)?)
+    } else {
+        None
+    };
+    let mut child = server::command(server, remote, false)
+        .map_err(before)?
         .stdin(if token.is_some() {
             Stdio::piped()
         } else {
@@ -538,11 +732,14 @@ fn stream_on_server(remote: &[&str], token: bool, mut line: impl FnMut(&str)) ->
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|error| format!("Cannot run ssh: {error}"))?;
+        .map_err(|error| before(format!("Cannot run ssh: {error}")))?;
     if let (Some(token), Some(mut input)) = (token, child.stdin.take()) {
         input
             .write_all(format!("{token}\n").as_bytes())
-            .map_err(|error| format!("Cannot pass the token: {error}"))?;
+            .map_err(|error| StreamFailure {
+                message: format!("Cannot pass the token: {error}"),
+                uncertain: true,
+            })?;
     }
     // Read stderr alongside, so a chatty one cannot fill its pipe and stall
     // the server while stdout is read.
@@ -554,26 +751,26 @@ fn stream_on_server(remote: &[&str], token: bool, mut line: impl FnMut(&str)) ->
     });
     let stdout = child.stdout.take().expect("piped stdout");
     each_line(stdout, |text| line(text));
-    let status = child.wait().map_err(|error| error.to_string())?;
+    let status = child.wait().map_err(|error| StreamFailure {
+        message: error.to_string(),
+        uncertain: true,
+    })?;
     let errors = errors.join().unwrap_or_default();
     if status.success() {
         Ok(())
     } else {
-        Err(server::failure(
-            server.host.trim(),
-            remote[0],
-            status.code(),
-            &errors,
-        ))
+        Err(StreamFailure {
+            message: server::failure(server.host.trim(), remote[0], status.code(), &errors),
+            uncertain: status.code().is_none_or(|code| code == 255),
+        })
     }
 }
 
 /// Runs `runberth REMOTE...` on the server in the settings and returns its
 /// output. With `token`, the app's GitHub token is passed on stdin.
-fn run_on_server(remote: &[&str], token: bool) -> Result<Vec<u8>, String> {
-    let config = config::load(&config::settings_path())?;
+fn run_with_config(config: &config::Config, remote: &[&str], token: bool) -> Result<Vec<u8>, String> {
     let server = config.server().ok_or("No server set")?;
-    let token = if token { Some(token::read(&config)?) } else { None };
+    let token = if token { Some(token::read(config)?) } else { None };
     let mut child = server::command(server, remote, false)?
         .stdin(if token.is_some() {
             Stdio::piped()
@@ -602,79 +799,24 @@ fn run_on_server(remote: &[&str], token: bool) -> Result<Vec<u8>, String> {
     }
 }
 
-/// Runs `runberth COMMAND` in a terminal window, where sudo can ask for a
-/// password and the output stays readable.
-/// Runs `runberth ARGS...` in a terminal window, where sudo can ask for a
-/// password and the output stays readable.
-fn run_in_terminal<S: AsRef<str>>(args: &[S]) {
-    let quote = |value: &str| format!("'{}'", value.replace('\'', "'\\''"));
-    let Ok(executable) = std::env::current_exe() else {
-        return;
-    };
-    let shown: Vec<&str> = args.iter().map(AsRef::as_ref).collect();
-    let quoted: Vec<String> = shown.iter().map(|arg| quote(arg)).collect();
-    let command = shown.first().copied().unwrap_or("runberth");
-    let line = format!(
-        "{} {}; echo; echo 'Press Return to close this window.'; read _",
-        quote(&executable.display().to_string()),
-        quoted.join(" ")
-    );
-    if cfg!(target_os = "macos") {
-        // Terminal runs a .command file it is asked to open.
-        let script = config::cache_dir().join(format!("runberth-{command}.command"));
-        let written = std::fs::create_dir_all(config::cache_dir())
-            .and_then(|()| std::fs::write(&script, format!("#!/bin/sh\n{line}\n")))
-            .and_then(|()| {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700))
-            });
-        match written {
-            Ok(()) => {
-                let _ = Command::new("open").args(["-a", "Terminal"]).arg(&script).spawn();
-            }
-            Err(error) => eprintln!("runberth-app: cannot write {}: {error}", script.display()),
-        }
-        return;
-    }
-    let terminals: [(&str, &[&str]); 5] = [
-        ("x-terminal-emulator", &["-e"]),
-        ("gnome-terminal", &["--"]),
-        ("konsole", &["-e"]),
-        ("xfce4-terminal", &["-x"]),
-        ("xterm", &["-e"]),
-    ];
-    let opened = terminals.iter().any(|(terminal, flag)| {
-        Command::new(terminal)
-            .args(*flag)
-            .args(["sh", "-c", &line])
-            .spawn()
-            .is_ok()
-    });
-    if !opened {
-        announce(
-            News::Problem,
-            "No terminal found",
-            &format!("Run `runberth {}` in a terminal", shown.join(" ")),
-            "",
-        );
-    }
-}
-
 /// The lines Show Logs fetches; `runberth logs OWNER/REPO --follow` streams.
 const LOG_LINES: &str = "300";
 
 /// Saves a repository's latest lock notes and runner journal to a file in the
 /// cache folder and opens it in the text editor.
-fn show_logs(repo: String) {
+fn show_logs(repo: String, config: Option<config::Config>) {
     in_background(move || {
         let path = config::cache_dir()
             .join("logs")
             .join(format!("{}.log", repo.replace('/', "-")));
-        let saved = run_on_server(&["logs", &repo, "--lines", LOG_LINES], false).and_then(|output| {
-            std::fs::create_dir_all(path.parent().expect("a logs folder"))
-                .and_then(|()| std::fs::write(&path, output))
-                .map_err(|error| format!("Cannot save the logs: {error}"))
-        });
+        let saved = config
+            .map_or_else(|| config::load(&config::settings_path()), Ok)
+            .and_then(|config| run_with_config(&config, &["logs", &repo, "--lines", LOG_LINES], false))
+            .and_then(|output| {
+                std::fs::create_dir_all(path.parent().expect("a logs folder"))
+                    .and_then(|()| std::fs::write(&path, output))
+                    .map_err(|error| format!("Cannot save the logs: {error}"))
+            });
         match saved {
             Ok(()) if cfg!(target_os = "macos") => {
                 // -t opens the text editor rather than the app for .log files.
@@ -726,36 +868,247 @@ fn show_settings() {
         Ok(config) => (config, String::new()),
         Err(error) => (config::Config::parse("{}").expect("empty settings parse"), error),
     };
+    let fields = settings::fields(&config);
+    if let Ok(mut base) = SETTINGS_BASE.lock() {
+        if base.is_none() {
+            *base = Some(fields.clone());
+        }
+    }
     let window = json!({
-        "fields": settings::fields(&config),
+        "fields": fields,
         "login": LOGIN.load(Ordering::Relaxed),
-        "token_stored": token::is_stored(),
         "sparkle": SPARKLE.load(Ordering::Relaxed),
         "version": env!("CARGO_PKG_VERSION"),
         "path": path.display().to_string(),
         "error": error,
         "installed": INSTALLED.load(Ordering::Relaxed),
+        "server_state": SERVER_STATE.lock().ok().and_then(|state| state.clone()),
         "activities": activity_lines(),
     });
+    // Native Settings requests token-check asynchronously after showing the window.
     native::show_settings(&window.to_string());
 }
 
 /// Removes Runberth from the server, as an activity with its steps: each line
 /// the server prints names one, or apt's package.
-fn cleanup_server(activity: activity::Handle) {
-    let result = stream_on_server(&["cleanup", "--execute", "--github-token-stdin"], true, |line| {
+/// A change to the server the app did not see end, as when it quit or
+/// crashed partway: reported until verified, and never started again on its own.
+fn report_unfinished() {
+    let unfinished = match activity::take_unfinished() {
+        Ok(Some(unfinished)) => unfinished,
+        Ok(None) => return,
+        Err(error) => {
+            activity::mark_uncertain("unknown", "", "the server");
+            activity::forget_unfinished_once_held();
+            activity::record("interrupted", "Interrupted server change", false, &error);
+            return;
+        }
+    };
+    let target = if unfinished.target.is_empty() {
+        "the server".to_owned()
+    } else {
+        unfinished.target.clone()
+    };
+    let kind = unfinished_kind(&unfinished);
+    let identity = if unfinished.target_identity.is_empty() {
+        config::load(&config::settings_path())
+            .ok()
+            .and_then(|config| {
+                config
+                    .server()
+                    .filter(|server| server.label() == target)
+                    .map(config::Server::identity)
+            })
+            .unwrap_or_default()
+    } else {
+        unfinished.target_identity.clone()
+    };
+    activity::mark_uncertain(&kind, &identity, &target);
+    // Reported once: from now on the saved hold says it, not the journal,
+    // which would announce the same interruption at every launch.
+    activity::forget_unfinished_once_held();
+    let result = format!(
+        "{} was interrupted: Runberth quit before it ended. Check {target}'s state before trying again",
+        unfinished.title
+    );
+    announce(
+        News::Problem,
+        &format!("{} was interrupted", unfinished.title),
+        "Check the server's state before trying again",
+        "",
+    );
+    activity::record("interrupted", &unfinished.title, false, &result);
+}
+
+fn unfinished_kind(unfinished: &activity::Unfinished) -> String {
+    if unfinished.key == "cleanup" || unfinished.title.starts_with("Removing Runberth") {
+        "cleanup".to_owned()
+    } else if let Some(repo) = unfinished.key.strip_prefix("repo:") {
+        let verb = match unfinished.verb.as_str() {
+            "Connecting" => "connect",
+            "Disconnecting" => "disconnect",
+            "Syncing" => "sync",
+            _ if unfinished.title.starts_with("Connecting ") => "connect",
+            _ if unfinished.title.starts_with("Disconnecting ") => "disconnect",
+            _ if unfinished.title.starts_with("Syncing ") => "sync",
+            _ => "unknown",
+        };
+        format!("repo:{verb}:{repo}")
+    } else {
+        "install".to_owned()
+    }
+}
+
+/// What Settings' Server tab says about the server: {"state": "installed",
+/// "version"}, "absent", "unavailable" or "unreachable" with a "detail",
+/// or "none" without a server set.
+fn server_state(result: Option<&Result<server::Status, server::Fault>>) -> serde_json::Value {
+    match result {
+        None => json!({"state": "none"}),
+        // "outdated" when older than this app: only then is there anything
+        // for Update Server… to do.
+        Some(Ok(status)) => json!({
+            "state": "installed",
+            "version": status.version,
+            "outdated": updates::server_is_older(&status.version),
+        }),
+        Some(Err(server::Fault::NotInstalled)) => json!({"state": "absent"}),
+        Some(Err(server::Fault::Unavailable(detail))) => json!({"state": "unavailable", "detail": detail}),
+        Some(Err(server::Fault::Unreachable(detail))) => json!({"state": "unreachable", "detail": detail}),
+    }
+}
+
+/// Every displayed result carries the exact connection it checked.
+fn bound_server_state(
+    server: Option<&config::Server>,
+    result: Option<&Result<server::Status, server::Fault>>,
+) -> serde_json::Value {
+    let mut state = server_state(result);
+    state["connection"] = serde_json::to_value(server).expect("Server serializes");
+    state
+}
+
+fn request_is_current(request: u64, latest: u64) -> bool {
+    request == latest
+}
+
+fn begin_server_request() -> u64 {
+    SERVER_REQUEST.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+fn publish_server_state(
+    request: u64,
+    server: Option<&config::Server>,
+    result: Option<&Result<server::Status, server::Fault>>,
+) {
+    let state = bound_server_state(server, result);
+    if let Ok(mut last) = SERVER_STATE.lock() {
+        if !request_is_current(request, SERVER_REQUEST.load(Ordering::SeqCst)) {
+            return;
+        }
+        *last = Some(state.clone());
+        // Queue under the same lock so concurrent publishers cannot reorder
+        // the native updates after checking their sequence.
+        native::settings_status(&json!({"server_state": state}).to_string());
+    }
+}
+
+/// The server's cleanup plan, read without changing anything, and the
+/// server it came from.
+fn read_plan() -> Result<(config::Config, String), String> {
+    let config = config::load(&config::settings_path())?;
+    config.server().ok_or("Enter the server's host first")?;
+    let plan = run_with_config(&config, &["cleanup"], false)?;
+    let plan = String::from_utf8_lossy(&plan).trim_end().to_owned();
+    cleanup_fingerprint(&plan)?;
+    Ok((config, plan))
+}
+
+/// The plan's fingerprint, which the server checks again as it removes:
+/// None from servers released before it, where the app's own check, reading
+/// the plan again just before removing, binds the cleanup to what was
+/// reviewed instead.
+fn cleanup_fingerprint(plan: &str) -> Result<Option<&str>, String> {
+    let Some(fingerprint) = plan
+        .lines()
+        .find_map(|line| line.strip_prefix("Plan fingerprint: "))
+    else {
+        return Ok(None);
+    };
+    if fingerprint.len() != 64 || !fingerprint.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err("The server returned an invalid cleanup plan fingerprint".into());
+    }
+    Ok(Some(fingerprint))
+}
+
+fn cleanup_matches(
+    config: &config::Config,
+    plan: &str,
+    server: &config::Server,
+    resources: &[String],
+) -> bool {
+    config.server() == Some(server) && plan::resources(plan) == resources
+}
+
+/// Asks to confirm a cleanup plan, grouped, with the server's own text;
+/// `changed` when it differs from the one confirmed before.
+fn show_plan(server: &config::Server, plan: &str, changed: bool) {
+    if let Ok(mut previewed) = PREVIEWED.lock() {
+        *previewed = Some((
+            server.clone(),
+            plan::resources(plan).into_iter().map(str::to_owned).collect(),
+        ));
+    }
+    native::settings_status(
+        &json!({
+            "cleanup_plan": plan,
+            "cleanup_groups": plan::groups(plan),
+            "cleanup_target": server.label(),
+            "cleanup_changed": changed,
+        })
+        .to_string(),
+    );
+}
+
+fn cleanup_server(activity: activity::Handle, config: &config::Config, plan: &str) {
+    let fingerprint = match cleanup_fingerprint(plan) {
+        Ok(fingerprint) => fingerprint,
+        Err(error) => return activity.finish(false, &error),
+    };
+    let mut started = false;
+    let mut command = vec!["cleanup", "--execute", "--github-token-stdin"];
+    if let Some(fingerprint) = fingerprint {
+        command.extend(["--expected-plan", fingerprint]);
+    }
+    let result = stream_with_config(config, &command, true, |line| {
+        started |= activity::numbered(line).is_some();
         activity.step(line);
     });
+    // Refused before its first step, as for a changed plan or a held job
+    // lock, it removed nothing: a plain failure. A lost connection, or a
+    // failure partway, needs checking.
+    let uncertain = result
+        .as_ref()
+        .err()
+        .is_some_and(|error| error.uncertain || started);
+    let result = result.map_err(|error| error.message);
     if result.is_ok() {
-        let server = config::load(&config::settings_path())
-            .ok()
-            .and_then(|config| config.server().cloned());
+        let server = config.server().cloned();
         if let Ok(mut removed) = REMOVED.lock() {
             *removed = server;
+        }
+    } else if uncertain {
+        if let Some(server) = config.server() {
+            activity::mark_uncertain("cleanup", &server.identity(), &server.label());
         }
     }
     let (ok, title, body) = match result {
         Ok(()) => (true, "Removed Runberth from the server".to_owned(), String::new()),
+        Err(error) if uncertain => (
+            false,
+            "Cleanup outcome needs checking".to_owned(),
+            format!("{error}. Test Connection and review a fresh cleanup plan before trying again"),
+        ),
         Err(error) => (false, "Couldn't remove Runberth".to_owned(), error),
     };
     announce(News::ended(ok), &title, &body, "");
@@ -765,31 +1118,103 @@ fn cleanup_server(activity: activity::Handle) {
 
 /// Runs `runberth install` without a terminal, as an activity with its
 /// steps. When sudo on the server asks for a password, which needs a
-/// terminal, it hands the install to Terminal, and the activity ends once
-/// the server has Runberth.
-fn install_in_app(args: &[String]) {
+/// terminal, it hands the install to Terminal and observes its exit status.
+fn install_in_app(args: &[String], target: Option<config::Server>) {
     let change = Change::of(args);
     // One key for both: an install and an update never run at once.
     let Some(activity) = activity::begin("install", change.title()) else {
         return;
     };
-    let result = run_self_streaming(args, |line| activity.step(line));
+    let target = target.map_or_else(
+        || {
+            config::load(&config::settings_path())
+                .and_then(|config| config.server().cloned().ok_or("No server set".to_owned()))
+        },
+        Ok,
+    );
+    let target = match target {
+        Ok(target) => target,
+        Err(error) => return finish_install(activity, change, Err(error), None, false),
+    };
+    if let Err(error) = activity.set_target(&target) {
+        return activity.finish(false, &error);
+    }
+    let pinned = match serde_json::to_string(&target) {
+        Ok(pinned) => pinned,
+        Err(error) => return finish_install(activity, change, Err(error.to_string()), None, false),
+    };
+    let result = run_self_streaming(args, &pinned, |line| activity.step(line));
     match result {
-        Err(output) if needs_password(&output) => {
+        Err(output)
+            if needs_password(&output)
+                && output.contains("[5/7] Installing Runberth")
+                && !output.contains("[6/7]") =>
+        {
             activity.step("sudo asks for the server's password: continue in Terminal");
-            if let Ok(mut pending) = INSTALLING_IN_TERMINAL.lock() {
-                *pending = Some((activity, change));
-            }
-            run_in_terminal(args);
+            let result = crate::terminal::run(args, &pinned);
+            // Out of sight in Terminal: it may have changed the server.
+            finish_install(activity, change, result, Some(&target), true);
         }
-        result => finish_install(activity, change, result.map_err(|output| last_line(&output))),
+        result => {
+            // Steps 1 to 4 check the server and copy files to a staging
+            // folder; step 5, install-host, is the first to change it.
+            let touched = result
+                .as_ref()
+                .err()
+                .is_none_or(|output| output.contains("[5/7]"));
+            finish_install(
+                activity,
+                change,
+                result.map_err(|output| last_line(&output)),
+                Some(&target),
+                touched,
+            );
+        }
     }
     wake(Wake::Refresh);
 }
 
-fn finish_install(activity: activity::Handle, change: Change, result: Result<(), String>) {
+fn finish_install(
+    activity: activity::Handle,
+    change: Change,
+    result: Result<(), String>,
+    target: Option<&config::Server>,
+    touched: bool,
+) {
+    // Failed before changing the server: a plain failure, nothing to verify.
+    if let (Err(error), false) = (&result, touched) {
+        let (title, body) = (change.failed().to_owned(), error.clone());
+        announce(News::Problem, &title, &body, "");
+        return activity.finish(false, &format!("{title}: {body}"));
+    }
+    let result = result.and_then(|()| {
+        let target = target.ok_or("The server target was not captured".to_owned())?;
+        match server::check(target) {
+            Ok(status) if status.version == env!("CARGO_PKG_VERSION") => Ok(()),
+            Ok(status) => Err(format!(
+                "The command ended, but {} reports Runberth {}; expected {}. Check the server before trying again",
+                target.label(), status.version, env!("CARGO_PKG_VERSION")
+            )),
+            Err(error) => Err(format!(
+                "The command ended, but its result on {} could not be verified: {error:?}. Check the server before trying again",
+                target.label()
+            )),
+        }
+    });
+    if let Some(target) = target {
+        if result.is_ok() {
+            activity::clear_uncertain("install", &target.identity());
+        } else {
+            activity::mark_uncertain("install", &target.identity(), &target.label());
+        }
+    }
     let (ok, title, body) = match result {
         Ok(()) => (true, change.done().to_owned(), String::new()),
+        Err(error) if target.is_some() => (
+            false,
+            "Server change needs verification".to_owned(),
+            format!("{error}. Test Connection before trying again"),
+        ),
         Err(error) => (false, change.failed().to_owned(), error),
     };
     announce(News::ended(ok), &title, &body, "");
@@ -816,7 +1241,7 @@ fn last_line(output: &str) -> String {
 
 /// Runs this app's own `runberth ARGS...` with no terminal, passing each
 /// line of its output and errors to `line`; the whole output on failure.
-fn run_self_streaming(args: &[String], mut line: impl FnMut(&str)) -> Result<(), String> {
+fn run_self_streaming(args: &[String], target: &str, mut line: impl FnMut(&str)) -> Result<(), String> {
     let executable = std::env::current_exe().map_err(|error| error.to_string())?;
     // One stream, in order: errors are steps' last words.
     let mut child = Command::new("/bin/sh")
@@ -824,6 +1249,7 @@ fn run_self_streaming(args: &[String], mut line: impl FnMut(&str)) -> Result<(),
         .arg(r#"exec "$0" "$@" 2>&1"#)
         .arg(&executable)
         .args(args)
+        .env(install::TARGET_ENV, target)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .spawn()
@@ -862,17 +1288,49 @@ fn install_arguments(choice: &str) -> Result<Vec<String>, String> {
     Ok(args)
 }
 
+/// The Settings action must use the connection actually shown when clicked.
+fn settings_target(shown: &str) -> Result<config::Server, String> {
+    settings_target_at(&config::settings_path(), shown)
+}
+
+fn settings_target_at(path: &std::path::Path, shown: &str) -> Result<config::Server, String> {
+    let shown: serde_json::Value =
+        serde_json::from_str(shown).map_err(|_| "Settings did not provide a server connection".to_owned())?;
+    let current = config::load(path)?;
+    let fields = settings::fields(&current);
+    // As saved: trimmed, and the port as a number however it was typed.
+    let normal = |value: &serde_json::Value| match value {
+        serde_json::Value::String(text) => text.trim().to_owned(),
+        other => other.to_string(),
+    };
+    if ["host", "user", "port", "key"]
+        .iter()
+        .any(|field| normal(&shown[*field]) != normal(&fields[*field]))
+    {
+        return Err("Server settings changed; reopen Settings before installing or updating".into());
+    }
+    current.server().cloned().ok_or("No server set".into())
+}
+
 fn change_settings(form: &str) {
     let path = config::settings_path();
+    let base = SETTINGS_BASE.lock().ok().and_then(|base| base.clone());
     let result = serde_json::from_str(form)
         .map_err(|_| "Unexpected settings form".to_owned())
-        .and_then(|form| settings::apply(&path, &form));
+        .and_then(|form| {
+            let base = base.ok_or("Settings must be reopened before saving".to_owned())?;
+            settings::apply_with_base(&path, &form, &base)
+        });
     let error = result.as_ref().err().cloned().unwrap_or_default();
     native::settings_status(&json!({"error": error}).to_string());
-    if result.is_ok() {
+    if let Ok(merged) = result {
+        if let Ok(mut base) = SETTINGS_BASE.lock() {
+            *base = Some(merged);
+        }
         if let Ok(config) = config::load(&path) {
             set_update_checks(config.check_updates);
         }
+        activities_to_settings();
         wake(Wake::Refresh);
     }
 }
@@ -929,32 +1387,199 @@ fn test_connection() {
         return;
     };
     in_background(move || {
-        let (message, ok) = match config::load(&config::settings_path()) {
-            Err(error) => (error, false),
-            Ok(config) => match config.server() {
-                None => ("Enter the server's host first".to_owned(), false),
-                Some(server) => match server::fetch(server) {
-                    Ok(status) => {
-                        let repos = status.runners.as_ref().map_or(0, Vec::len);
-                        let noun = if repos == 1 { "repository" } else { "repositories" };
-                        (
-                            format!("Connected: Runberth {}, {repos} {noun}", status.version),
-                            true,
-                        )
-                    }
-                    Err(error) => (error, false),
-                },
-            },
+        let config = config::load(&config::settings_path());
+        let config = match config {
+            Err(error) => return activity.finish(false, &format!("Couldn't test the connection: {error}")),
+            Ok(config) => config,
         };
-        activity.finish(
-            ok,
-            &if ok {
-                message
-            } else {
-                format!("Couldn't connect: {message}")
-            },
-        );
+        let server = match config.server().cloned() {
+            None => {
+                return activity.finish(
+                    false,
+                    "Couldn't test the connection: enter the server's host first",
+                );
+            }
+            Some(server) => server,
+        };
+        if let Ok(mut tested) = TESTED_SERVER.lock() {
+            *tested = Some((activity.id(), server.clone()));
+        }
+        let request = begin_server_request();
+        let result = server::check(&server);
+        publish_server_state(request, Some(&server), Some(&result));
+        match result {
+            Ok(status) => {
+                clear_answered(&server);
+                if let Some(kind) = activity::uncertain_kind(&server.identity()) {
+                    if kind.starts_with("repo:") {
+                        match check_repository_recovery(&config, &status, &kind) {
+                            Ok(state) => {
+                                activity::clear_uncertain(&kind, &server.identity());
+                                return activity.finish(true, &format!("Connected; {state}"));
+                            }
+                            Err(error) => {
+                                return activity.finish(false, &format!(
+                                    "Connected, but the interrupted repository change still needs review: {error}"
+                                ));
+                            }
+                        }
+                    }
+                }
+                let repos = status.runners.as_ref().map_or(0, Vec::len);
+                let noun = if repos == 1 { "repository" } else { "repositories" };
+                activity.finish(
+                    true,
+                    &format!("Connected: Runberth {}, {repos} {noun}", status.version),
+                );
+            }
+            // SSH worked: the connection is fine, and the next step is to
+            // install Runberth, not to fix anything. A cleanup that lost its
+            // connection plainly finished: nothing is left to review.
+            Err(server::Fault::NotInstalled) => {
+                clear_answered(&server);
+                activity::clear_uncertain("cleanup", &server.identity());
+                activity.notice("Connected: Runberth is not installed; choose Install Runberth…");
+            }
+            Err(server::Fault::Unreachable(reason)) => {
+                activity.finish(false, &format!("Couldn't reach the server: {reason}"));
+            }
+            // It answered: an interrupted install or update is what left
+            // it so, and Update Server… is the fix, so it may run.
+            Err(server::Fault::Unavailable(reason)) => {
+                clear_answered(&server);
+                activity.finish(false, &format!("Couldn't read Runberth's status: {reason}"));
+            }
+        }
     });
+}
+
+/// What an answer from the server verifies: it is reachable and its
+/// install is in a known state, so an interrupted install or update, an
+/// unknown change, or a failed sync, which runs again safely, no longer
+/// holds changes back. Connects, disconnects, and cleanups need their own
+/// checks against the server and GitHub.
+fn clear_answered(server: &config::Server) {
+    let identity = server.identity();
+    let Some(kind) = activity::uncertain_kind(&identity) else {
+        return;
+    };
+    if kind == "install"
+        || kind == "unknown"
+        || kind.starts_with("repo:sync:")
+        || kind.starts_with("repo:unknown:")
+    {
+        activity::clear_uncertain(&kind, &identity);
+    }
+}
+
+fn check_repository_recovery(
+    config: &config::Config,
+    status: &server::Status,
+    kind: &str,
+) -> Result<String, String> {
+    let (verb, repo) = kind
+        .strip_prefix("repo:")
+        .and_then(|rest| rest.split_once(':'))
+        .ok_or("Unknown interrupted repository operation")?;
+    let runners = status
+        .runners
+        .as_ref()
+        .ok_or("The server cannot list its runners")?;
+    let local = runners.iter().find(|runner| runner.repo == repo);
+    let github = github::GitHub::new(token::read(config)?);
+    match verb {
+        "connect" | "disconnect" => {
+            let remote = github.runner_exists(repo)?;
+            if let Some(retry) = partial_repository_recovery(status, local, verb, repo, remote)? {
+                return Ok(retry);
+            }
+            if local.is_some() != remote {
+                return Err(format!(
+                    "{repo}: local runner {}, GitHub registration {}; inspect both before retrying",
+                    if local.is_some() { "present" } else { "absent" },
+                    if remote { "present" } else { "absent" }
+                ));
+            }
+            if verb == "connect" {
+                if let Some(local) = local {
+                    runner_recovery_ready(status, local)?;
+                }
+            } else if !remote {
+                let packages = status
+                    .packages
+                    .as_ref()
+                    .ok_or("The server cannot report package requests")?;
+                if packages
+                    .values()
+                    .any(|requesters| requesters.iter().any(|requester| requester == repo))
+                {
+                    return Err(format!(
+                        "{repo}: runner is absent, but package requests remain; inspect cleanup before retrying"
+                    ));
+                }
+            }
+            Ok(format!(
+                "{repo}: local runner {}, GitHub registration {}. State agrees; review before retrying",
+                if local.is_some() { "present" } else { "absent" },
+                if remote { "present" } else { "absent" }
+            ))
+        }
+        _ => Err("Unknown interrupted repository operation".into()),
+    }
+}
+
+/// A failed change may have committed its registry entry but not its final
+/// runner state. Clear the interruption guard only when the old service is
+/// inactive and no job holds the host lock, so the matching menu action can
+/// finish the change.
+fn partial_repository_recovery(
+    status: &server::Status,
+    local: Option<&server::Runner>,
+    verb: &str,
+    repo: &str,
+    remote: bool,
+) -> Result<Option<String>, String> {
+    let Some(local) = local else { return Ok(None) };
+    let retry = if verb == "connect" && !local.ready {
+        Some("runner setup is incomplete; choose Finish Connection to retry")
+    } else if verb == "disconnect" && !remote {
+        Some("runner removal is incomplete; choose Disconnect to retry")
+    } else {
+        None
+    };
+    let Some(retry) = retry else { return Ok(None) };
+    let holders = status
+        .lock
+        .as_ref()
+        .ok_or("The server cannot report the job lock")?;
+    if !matches!(local.service.as_str(), "inactive" | "failed" | "unknown")
+        || holders.iter().any(|holder| holder.repo.as_deref() == Some(repo))
+    {
+        return Err(format!(
+            "{repo}: runner change is incomplete, but its service or job is active; inspect it before retrying"
+        ));
+    }
+    Ok(Some(format!("{repo}: {retry}")))
+}
+
+fn runner_recovery_ready(status: &server::Status, runner: &server::Runner) -> Result<(), String> {
+    if !runner.ready {
+        return Err(format!(
+            "{}: registration exists, but the runner service or job hooks are incomplete; run connect again after inspection",
+            runner.repo
+        ));
+    }
+    if status.mode == "on-demand" {
+        if status.dock.as_deref() != Some("active") {
+            return Err("The on-demand dock is not running".into());
+        }
+    } else if runner.service != "active" {
+        return Err(format!(
+            "{}: runner service is {}; inspect it before retrying",
+            runner.repo, runner.service
+        ));
+    }
+    Ok(())
 }
 
 /// Sparkle keeps its own schedule in the macOS app; the release check
@@ -965,10 +1590,19 @@ fn set_update_checks(enabled: bool) {
     }
 }
 
+fn test_matches(id: u64, tested: Option<&(u64, config::Server)>, current: Option<&config::Server>) -> bool {
+    tested.is_some_and(|(test_id, server)| *test_id == id && current == Some(server))
+}
+
 fn publish(view: &View) {
+    // Also expires native results when idle and invalidates tests after external settings edits.
+    activities_to_settings();
     let (menu, actions) = menu::build(view);
     if let Ok(mut current) = ACTIONS.lock() {
-        *current = Some(actions);
+        *current = Some(MenuActions {
+            server: view.server_target.clone(),
+            actions,
+        });
     }
     let menu = menu.to_string();
     // RUNBERTH_APP_TRACE=1 prints each menu, for troubleshooting.
@@ -995,8 +1629,9 @@ struct Poller {
     rejection_announced: bool,
     /// When the repositories' manifests were last compared with the server's.
     manifests_checked: Option<Instant>,
-    /// The manifest SHA a sync was started for, per repository, so a sync
-    /// that fails is not repeated until the file changes again.
+    sync_server: Option<config::Server>,
+    /// In-flight manifests for sync_server; completed work is confirmed by
+    /// the server's next reported manifest SHA, never a permanent local cache.
     synced: HashMap<String, String>,
 }
 
@@ -1011,9 +1646,28 @@ fn rejected_line() -> String {
 }
 
 impl Poller {
+    fn select_sync_server(&mut self, server: Option<&config::Server>) {
+        if self.sync_server.as_ref() != server {
+            self.sync_server = server.cloned();
+            self.synced.clear();
+            self.manifests_checked = None;
+        }
+    }
+
+    fn sync_finished(&mut self, server: &config::Server, repo: &str, sha: &str) {
+        if self.sync_server.as_ref() == Some(server) {
+            finish_sync_attempt(&mut self.synced, repo, sha);
+        }
+    }
+
     /// Syncs each connected repository whose .github/runberth.json changed
     /// since the server applied it, as when packages were added to it.
-    fn sync_changed_manifests(&mut self, github: &github::GitHub, status: Option<&server::Status>) {
+    fn sync_changed_manifests(
+        &mut self,
+        github: &github::GitHub,
+        status: &server::Status,
+        config: &config::Config,
+    ) {
         if self
             .manifests_checked
             .is_some_and(|checked| checked.elapsed() < MANIFEST_INTERVAL)
@@ -1021,7 +1675,7 @@ impl Poller {
             return;
         }
         self.manifests_checked = Some(Instant::now());
-        let runners = status.and_then(|status| status.runners.as_ref());
+        let runners = status.runners.as_ref();
         for runner in runners.into_iter().flatten() {
             // Older servers do not record it.
             let Some(applied) = &runner.manifest_sha else {
@@ -1030,9 +1684,13 @@ impl Poller {
             let Ok(Some(current)) = github.manifest_sha(&runner.repo) else {
                 continue;
             };
-            if needs_sync(applied, &current, self.synced.get(&runner.repo)) {
+            // While another change runs, the sync waits for a later
+            // refresh rather than being refused and not tried again.
+            if needs_sync(applied, &current, self.synced.get(&runner.repo))
+                && activity::change_running().is_none()
+                && start_sync(runner.repo.clone(), current.clone(), config.clone())
+            {
                 self.synced.insert(runner.repo.clone(), current);
-                start_sync(runner.repo.clone());
             }
         }
     }
@@ -1042,7 +1700,7 @@ impl Poller {
     fn remember(
         &mut self,
         server: Option<&config::Server>,
-        result: Option<&Result<server::Status, String>>,
+        result: Option<&Result<server::Status, server::Fault>>,
     ) -> Option<&server::Status> {
         if self.last_status.as_ref().map(|(from, _)| from) != server {
             self.last_status = None;
@@ -1060,28 +1718,18 @@ impl Poller {
             config::Config::parse("{}").expect("empty settings parse")
         });
         let server = config.server().cloned();
-        let result = server.as_ref().map(server::fetch);
+        self.select_sync_server(server.as_ref());
+        let request = begin_server_request();
+        let result = server.as_ref().map(server::check);
         let installed = match &result {
             Some(Ok(_)) => 1,
-            Some(Err(error)) if error == server::NOT_INSTALLED => 0,
+            Some(Err(server::Fault::NotInstalled)) => 0,
             _ => -1,
         };
         if INSTALLED.swap(installed, Ordering::Relaxed) != installed {
             native::settings_status(&json!({"installed": installed}).to_string());
         }
-        // A change handed to Terminal ends once the server shows it.
-        if let Some(Ok(status)) = &result {
-            let finished = INSTALLING_IN_TERMINAL.lock().ok().and_then(|mut pending| {
-                if pending.as_ref().is_some_and(|(_, change)| change.done_on(status)) {
-                    pending.take()
-                } else {
-                    None
-                }
-            });
-            if let Some((activity, change)) = finished {
-                finish_install(activity, change, Ok(()));
-            }
-        }
+        publish_server_state(request, server.as_ref(), result.as_ref());
         let removed = REMOVED.lock().is_ok_and(|mut removed| {
             // Answering again, as after a new install, or another server.
             if removed.as_ref() != server.as_ref() || matches!(result, Some(Ok(_))) {
@@ -1151,8 +1799,8 @@ impl Poller {
         }
         let names: Vec<String> = repos.iter().map(|repo| repo.repo.clone()).collect();
         self.tracker.retain(&names);
-        if let Some(github) = &github {
-            self.sync_changed_manifests(github, last_status.as_ref());
+        if let (Some(github), Some(Ok(status))) = (&github, &result) {
+            self.sync_changed_manifests(github, status, &config);
         }
         let rejected = repos
             .iter()
@@ -1183,6 +1831,7 @@ impl Poller {
             self.check_updates = false;
         }
         View {
+            server_target: server.clone(),
             server_name: server.as_ref().map(config::Server::label),
             server: result,
             repos,
@@ -1212,6 +1861,7 @@ fn poll(receiver: Receiver<Wake>) {
         candidates: None,
         rejection_announced: false,
         manifests_checked: None,
+        sync_server: None,
         synced: HashMap::new(),
     };
     loop {
@@ -1251,6 +1901,17 @@ fn poll(receiver: Receiver<Wake>) {
                     activities_to_settings();
                 }
                 Ok(Wake::Refresh) | Err(RecvTimeoutError::Timeout) => break,
+                Ok(Wake::SyncFinished {
+                    server,
+                    repo,
+                    sha,
+                    retry,
+                }) => {
+                    if retry {
+                        poller.sync_finished(&server, &repo, &sha);
+                    }
+                    break;
+                }
                 Ok(Wake::MenuOpened) if refreshed.elapsed() >= RECENT => break,
                 Ok(Wake::MenuOpened) => continue,
                 Ok(Wake::CheckUpdates) => {
@@ -1336,6 +1997,71 @@ pub extern "C" fn runberth_app_main() -> c_int {
 mod tests {
     use super::*;
 
+    #[test]
+    fn interrupted_connect_needs_a_ready_runner() {
+        let mut status = server::Status::parse(
+            r#"{"format":1,"version":"0.2.5","mode":"always-on","runners":[{"repo":"o/r","service":"active","ready":false}]}"#,
+        ).unwrap();
+        let runner = &status.runners.as_ref().unwrap()[0];
+        assert!(
+            runner_recovery_ready(&status, runner)
+                .unwrap_err()
+                .contains("incomplete")
+        );
+        status.runners.as_mut().unwrap()[0].ready = true;
+        let runner = &status.runners.as_ref().unwrap()[0];
+        assert!(runner_recovery_ready(&status, runner).is_ok());
+        status.runners.as_mut().unwrap()[0].service = "inactive".into();
+        let runner = &status.runners.as_ref().unwrap()[0];
+        assert!(runner_recovery_ready(&status, runner).is_err());
+    }
+
+    #[test]
+    fn interrupted_partial_runner_change_can_be_retried_when_idle() {
+        let mut status = server::Status::parse(
+            r#"{"format":1,"version":"0.2.5","mode":"always-on","lock":[],"runners":[{"repo":"o/r","service":"inactive","ready":false}]}"#,
+        ).unwrap();
+        let runner = &status.runners.as_ref().unwrap()[0];
+        assert!(
+            partial_repository_recovery(&status, Some(runner), "connect", "o/r", false)
+                .unwrap()
+                .unwrap()
+                .contains("Finish Connection")
+        );
+        assert!(
+            partial_repository_recovery(&status, Some(runner), "disconnect", "o/r", false)
+                .unwrap()
+                .unwrap()
+                .contains("Disconnect")
+        );
+        status.runners.as_mut().unwrap()[0].service = "active".into();
+        let runner = &status.runners.as_ref().unwrap()[0];
+        assert!(partial_repository_recovery(&status, Some(runner), "connect", "o/r", false).is_err());
+        status.runners.as_mut().unwrap()[0].service = "inactive".into();
+        status.lock = None;
+        let runner = &status.runners.as_ref().unwrap()[0];
+        assert!(partial_repository_recovery(&status, Some(runner), "connect", "o/r", false).is_err());
+    }
+
+    #[test]
+    fn interrupted_repository_work_keeps_its_own_recovery_kind() {
+        let mut unfinished = activity::Unfinished {
+            key: "repo:owner/example".into(),
+            title: "Connecting example".into(),
+            verb: "Connecting".into(),
+            target: "ubuntu@host".into(),
+            target_identity: "target".into(),
+            started: 0,
+        };
+        assert_eq!(unfinished_kind(&unfinished), "repo:connect:owner/example");
+        unfinished.verb = "Disconnecting".into();
+        assert_eq!(unfinished_kind(&unfinished), "repo:disconnect:owner/example");
+        unfinished.verb = "Syncing".into();
+        assert_eq!(unfinished_kind(&unfinished), "repo:sync:owner/example");
+        unfinished.key = "cleanup".into();
+        assert_eq!(unfinished_kind(&unfinished), "cleanup");
+    }
+
     fn poller() -> Poller {
         Poller {
             tracker: runs::Tracker::default(),
@@ -1346,6 +2072,7 @@ mod tests {
             candidates: None,
             rejection_announced: false,
             manifests_checked: None,
+            sync_server: None,
             synced: HashMap::new(),
         }
     }
@@ -1360,6 +2087,197 @@ mod tests {
     }
 
     #[test]
+    fn menu_actions_require_the_displayed_connection() {
+        let original = server("first");
+        let mut config = config::Config::parse("{}").unwrap();
+        config.server = Some(original.clone());
+        assert!(menu_config(Some(&original), config.clone()).is_ok());
+        assert!(menu_config(None, config.clone()).is_err());
+        for change in 0..4 {
+            let mut other = config.clone();
+            let target = other.server.as_mut().unwrap();
+            match change {
+                0 => target.host = "second".into(),
+                1 => target.port = 2222,
+                2 => target.user = "different".into(),
+                _ => target.key = Some("/another/key".into()),
+            }
+            assert!(menu_config(Some(&original), other).is_err());
+        }
+        // The validated snapshot stays pinned even if settings change later.
+        let captured = menu_config(Some(&original), config.clone()).unwrap();
+        config.server = Some(server("second"));
+        assert_eq!(captured.server(), Some(&original));
+    }
+
+    #[test]
+    fn released_servers_clean_up_without_a_plan_fingerprint() {
+        let old =
+            "Runberth server cleanup plan:\n  swap: /swapfile\nDry run only. Use --execute after review.";
+        assert_eq!(cleanup_fingerprint(old), Ok(None));
+        let fingerprint = "a".repeat(64);
+        let new = format!("{old}\nPlan fingerprint: {fingerprint}");
+        assert_eq!(cleanup_fingerprint(&new), Ok(Some(fingerprint.as_str())));
+        assert!(cleanup_fingerprint(&format!("{old}\nPlan fingerprint: xyz")).is_err());
+    }
+
+    #[test]
+    fn settings_install_rejects_an_external_server_change() {
+        let dir = std::env::temp_dir().join(format!("runberth-settings-target-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        std::fs::write(&path, r#"{"server":{"host":"first"}}"#).unwrap();
+        let shown = settings::fields(&config::load(&path).unwrap()).to_string();
+        assert_eq!(settings_target_at(&path, &shown).unwrap().host, "first");
+        // Spaces and a port typed as text are what Settings sends, and
+        // what it saves without: the same server.
+        let mut typed = settings::fields(&config::load(&path).unwrap());
+        typed["host"] = serde_json::json!(" first ");
+        typed["port"] = serde_json::json!("22");
+        assert_eq!(
+            settings_target_at(&path, &typed.to_string()).unwrap().host,
+            "first"
+        );
+        std::fs::write(&path, r#"{"server":{"host":"second"}}"#).unwrap();
+        assert!(settings_target_at(&path, &shown).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn switching_servers_resets_sync_and_ignores_old_completions() {
+        let mut poller = poller();
+        let first = server("first");
+        let second = server("second");
+        poller.select_sync_server(Some(&first));
+        poller.synced.insert("o/repo".into(), "new".into());
+        poller.manifests_checked = Some(Instant::now());
+        poller.select_sync_server(Some(&second));
+        assert!(poller.manifests_checked.is_none());
+        assert!(needs_sync("old", "new", poller.synced.get("o/repo")));
+        poller.synced.insert("o/repo".into(), "new".into());
+        poller.sync_finished(&first, "o/repo", "new");
+        assert!(poller.synced.contains_key("o/repo"));
+        poller.sync_finished(&second, "o/repo", "new");
+        assert!(poller.synced.is_empty());
+        assert!(needs_sync("old", "new", poller.synced.get("o/repo")));
+        assert!(!needs_sync("new", "new", poller.synced.get("o/repo")));
+    }
+
+    #[test]
+    fn cleanup_confirmation_requires_the_same_server_and_resources() {
+        let mut config = config::Config::parse(r#"{"server":{"host":"first"}}"#).unwrap();
+        let confirmed = config.server().unwrap().clone();
+        let plan = "Runberth server cleanup plan:\n  swap: /swapfile\n";
+        let resources = vec!["swap: /swapfile".to_owned()];
+        assert!(cleanup_matches(&config, plan, &confirmed, &resources));
+        assert!(!cleanup_matches(
+            &config,
+            "swap: /another",
+            &confirmed,
+            &resources
+        ));
+        config.server.as_mut().unwrap().host = "second".into();
+        assert!(!cleanup_matches(&config, plan, &confirmed, &resources));
+        config.server = Some(confirmed.clone());
+        config.server.as_mut().unwrap().port = 2222;
+        assert!(!cleanup_matches(&config, plan, &confirmed, &resources));
+    }
+
+    #[test]
+    fn connection_results_only_describe_the_exact_server_tested() {
+        let first = server("first");
+        let test = (7, first.clone());
+        assert!(test_matches(7, Some(&test), Some(&first)));
+        assert!(!test_matches(8, Some(&test), Some(&first)));
+        assert!(!test_matches(7, Some(&test), Some(&server("second"))));
+        assert!(!test_matches(7, Some(&test), None));
+        let mut changed = first.clone();
+        changed.port = 2222;
+        assert!(!test_matches(7, Some(&test), Some(&changed)));
+        changed = first;
+        changed.key = Some("another-key".into());
+        assert!(!test_matches(7, Some(&test), Some(&changed)));
+    }
+
+    #[test]
+    fn earlier_poll_cannot_replace_a_later_manual_test() {
+        let poll = 1;
+        let manual_test = 2;
+        assert!(request_is_current(manual_test, manual_test));
+        assert!(!request_is_current(poll, manual_test));
+        assert!(!request_is_current(manual_test, 3));
+    }
+
+    #[test]
+    fn connection_cards_keep_failure_kind_and_exact_connection() {
+        let first = server("first");
+        let unavailable = bound_server_state(
+            Some(&first),
+            Some(&Err(server::Fault::Unavailable("sudo denied".into()))),
+        );
+        assert_eq!(unavailable["state"], "unavailable");
+        assert_eq!(unavailable["detail"], "sudo denied");
+        assert_eq!(unavailable["connection"], serde_json::to_value(&first).unwrap());
+        let unreachable = bound_server_state(
+            Some(&first),
+            Some(&Err(server::Fault::Unreachable("host key failed".into()))),
+        );
+        assert_eq!(unreachable["state"], "unreachable");
+        for changed in [
+            config::Server {
+                host: "second".into(),
+                ..first.clone()
+            },
+            config::Server {
+                user: "other".into(),
+                ..first.clone()
+            },
+            config::Server {
+                port: 2222,
+                ..first.clone()
+            },
+            config::Server {
+                key: Some("other-key".into()),
+                ..first.clone()
+            },
+        ] {
+            assert_ne!(
+                unavailable["connection"],
+                bound_server_state(Some(&changed), None)["connection"]
+            );
+        }
+        assert!(bound_server_state(None, None)["connection"].is_null());
+    }
+
+    #[test]
+    fn settings_hear_each_server_state_with_its_details() {
+        assert_eq!(server_state(None), json!({"state": "none"}));
+        let current = server::Status::parse(&format!(
+            r#"{{"format": 1, "version": "{}", "mode": "on-demand"}}"#,
+            env!("CARGO_PKG_VERSION")
+        ))
+        .unwrap();
+        assert_eq!(
+            server_state(Some(&Ok(current))),
+            json!({"state": "installed", "version": env!("CARGO_PKG_VERSION"), "outdated": false})
+        );
+        let old = server::Status::parse(r#"{"format": 1, "version": "0.0.1", "mode": "on-demand"}"#).unwrap();
+        assert_eq!(server_state(Some(&Ok(old)))["outdated"], true);
+        assert_eq!(
+            server_state(Some(&Err(server::Fault::NotInstalled))),
+            json!({"state": "absent"})
+        );
+        assert_eq!(
+            server_state(Some(&Err(server::Fault::Unreachable("timed out".into())))),
+            json!({"state": "unreachable", "detail": "timed out"})
+        );
+        assert_eq!(
+            server_state(Some(&Err(server::Fault::Unavailable("too old".into())))),
+            json!({"state": "unavailable", "detail": "too old"})
+        );
+    }
+
+    #[test]
     fn the_last_answer_belongs_to_its_server() {
         let status =
             server::Status::parse(r#"{"format": 1, "version": "0.2.0", "mode": "on-demand"}"#).unwrap();
@@ -1370,7 +2288,7 @@ mod tests {
             Some(&status)
         );
         // Unreachable: the repositories stay listed from the last answer.
-        let timeout = Err("Connection timed out".to_owned());
+        let timeout = Err(server::Fault::Unreachable("Connection timed out".to_owned()));
         assert_eq!(poller.remember(Some(&first), Some(&timeout)), Some(&status));
         // Another server: nothing is known about it yet.
         assert_eq!(poller.remember(Some(&second), Some(&timeout)), None);
@@ -1433,7 +2351,7 @@ mod install_tests {
     }
 
     #[test]
-    fn an_update_reads_as_one_and_ends_on_this_version() {
+    fn an_update_reads_as_one() {
         let update = Change::of(&["update".to_owned()]);
         assert_eq!(update, Change::Update);
         assert_eq!(update.title(), "Updating Runberth on the server");
@@ -1441,24 +2359,21 @@ mod install_tests {
             Change::of(&["install".to_owned(), "--swap".to_owned()]),
             Change::Install
         );
-        let status = |version: &str| {
-            server::Status::parse(&format!(
-                r#"{{"format": 1, "version": "{version}", "mode": "on-demand"}}"#
-            ))
-            .unwrap()
-        };
-        assert!(!update.done_on(&status("0.0.1")));
-        assert!(update.done_on(&status(env!("CARGO_PKG_VERSION"))));
-        assert!(Change::Install.done_on(&status("0.0.1")));
     }
 
     #[test]
-    fn a_changed_manifest_is_synced_once_per_version() {
+    fn a_failed_sync_can_retry_the_same_manifest() {
         assert!(!needs_sync("a", "a", None));
         assert!(needs_sync("a", "b", None));
-        // Tried for b, and it failed: not again until the file changes.
-        assert!(!needs_sync("a", "b", Some(&"b".to_owned())));
-        assert!(needs_sync("a", "c", Some(&"b".to_owned())));
+        let mut synced = HashMap::from([("o/repo".to_owned(), "b".to_owned())]);
+        assert!(!needs_sync("a", "b", synced.get("o/repo")));
+        finish_sync_attempt(&mut synced, "o/repo", "b");
+        assert!(needs_sync("a", "b", synced.get("o/repo")));
+        synced.insert("o/repo".into(), "c".into());
+        finish_sync_attempt(&mut synced, "o/repo", "b");
+        assert_eq!(synced.get("o/repo").map(String::as_str), Some("c"));
+        finish_sync_attempt(&mut synced, "o/repo", "c");
+        assert!(needs_sync("a", "c", synced.get("o/repo")));
     }
 
     #[test]

@@ -27,12 +27,29 @@ fn parse_installed(listing: &str) -> BTreeSet<String> {
         .collect()
 }
 
-/// Installed package names without dpkg's architecture qualifier.
+/// Installed package names with only the native architecture suffix removed.
 pub fn installed_names() -> Result<BTreeSet<String>> {
-    Ok(installed()?
+    let native = system::output("dpkg", &["--print-architecture"])?;
+    Ok(normalized_names(installed()?, native.trim()))
+}
+
+fn normalized_names(names: impl IntoIterator<Item = String>, native: &str) -> BTreeSet<String> {
+    names
         .into_iter()
-        .map(|package| package.split(':').next().unwrap_or_default().to_owned())
-        .collect())
+        .map(|name| canonical(&name, native).to_owned())
+        .collect()
+}
+
+/// Merge native aliases without merging packages from different architectures.
+fn normalized_requests(requests: Requests, native: &str) -> Requests {
+    let mut normalized = Requests::new();
+    for (package, requesters) in requests {
+        normalized
+            .entry(canonical(&package, native).to_owned())
+            .or_default()
+            .extend(requesters);
+    }
+    normalized
 }
 
 pub fn is_installed(package: &str) -> bool {
@@ -127,8 +144,8 @@ pub fn plan(
 pub struct Report {
     pub installed: Vec<String>,
     pub removed: Vec<String>,
-    /// Released packages left installed: purging them would remove
-    /// packages Runberth did not install.
+    /// Released packages left installed: purging would remove unowned or
+    /// still-requested packages.
     pub kept: Vec<String>,
 }
 
@@ -142,7 +159,7 @@ impl Report {
         }
         if !self.kept.is_empty() {
             println!(
-                "Kept {}: removing it would also remove packages Runberth did not install",
+                "Kept {}: removing it would also remove packages still needed or not installed by Runberth",
                 self.kept.join(" ")
             );
         }
@@ -152,12 +169,9 @@ impl Report {
     }
 }
 
-fn tracked(registry: &Registry) -> Result<BTreeSet<String>> {
+fn tracked(registry: &Registry, native: &str) -> Result<BTreeSet<String>> {
     let all: Vec<String> = crate::registry::read_record(&registry.packages_path())?.unwrap_or_default();
-    Ok(all
-        .into_iter()
-        .map(|package| package.split(':').next().unwrap_or_default().to_owned())
-        .collect())
+    Ok(normalized_names(all, native))
 }
 
 /// Makes `requester` need exactly `wanted`: installs what is missing, with
@@ -172,12 +186,18 @@ pub fn request(registry: &Registry, requester: &str, wanted: &[String]) -> Resul
     {
         bail!("Invalid package name: {bad}");
     }
+    let native = system::output("dpkg", &["--print-architecture"])?;
+    let native = native.trim();
+    let wanted: Vec<String> = normalized_names(wanted.iter().cloned(), native)
+        .into_iter()
+        .collect();
+    let previous = normalized_requests(registry.requests()?, native);
     let plan = plan(
-        &registry.requests()?,
+        &previous,
         requester,
-        wanted,
-        &installed_names()?,
-        &tracked(registry)?,
+        &wanted,
+        &normalized_names(installed()?, native),
+        &tracked(registry, native)?,
     );
     let mut report = Report::default();
     if !plan.install.is_empty() {
@@ -192,18 +212,28 @@ pub fn request(registry: &Registry, requester: &str, wanted: &[String]) -> Resul
             );
         }
         report.installed = plan.install.clone();
+        // Record the new requests at once, with the old ones still there
+        // until purging succeeds: a failed purge must not leave what was
+        // just installed unrequested, and so unprotected from another
+        // repository's purge.
+        let mut both = previous.clone();
+        for (package, requesters) in &plan.requests {
+            both.entry(package.clone())
+                .or_default()
+                .extend(requesters.iter().cloned());
+        }
+        registry.set_requests(&both)?;
     }
-    // Recorded before any purge, so a failed purge never forgets a request.
-    registry.set_requests(&plan.requests)?;
+    // Keep the old requests until purging succeeds. If apt fails or this
+    // process stops, the next attempt must still find packages to release.
     if !plan.release.is_empty() {
         let mut simulate = vec!["-s", "purge", "--autoremove", "--"];
         simulate.extend(plan.release.iter().map(String::as_str));
         let simulation = system::output("apt-get", &simulate)?;
-        let native = system::output("dpkg", &["--print-architecture"])?;
         let tracked: Vec<String> =
             crate::registry::read_record(&registry.packages_path())?.unwrap_or_default();
         let tracked: Vec<&str> = tracked.iter().map(String::as_str).collect();
-        if untracked_removals(&simulation, &tracked, native.trim()).is_empty() {
+        if purge_is_safe(&simulation, &tracked, native.trim(), &plan.requests) {
             let mut purge = vec!["purge", "-y", "--autoremove", "--"];
             purge.extend(plan.release.iter().map(String::as_str));
             system::run("apt-get", &purge)?;
@@ -211,12 +241,13 @@ pub fn request(registry: &Registry, requester: &str, wanted: &[String]) -> Resul
                 .into_iter()
                 .map(|package| canonical(&package, native.trim()).to_owned())
                 .collect();
-            registry.forget_packages(&purged)?;
+            registry.forget_packages(&purged, native)?;
             report.removed = plan.release;
         } else {
             report.kept = plan.release;
         }
     }
+    registry.set_requests(&plan.requests)?;
     Ok(report)
 }
 
@@ -259,9 +290,87 @@ pub fn untracked_removals(simulation: &str, tracked: &[&str], native: &str) -> V
         .collect()
 }
 
+/// Protect both host-owned packages and every remaining repository request,
+/// including requested packages that apt still marks as automatic dependencies.
+fn purge_is_safe(simulation: &str, tracked: &[&str], native: &str, requests: &Requests) -> bool {
+    let needed: BTreeSet<&str> = requests.keys().map(|name| canonical(name, native)).collect();
+    untracked_removals(simulation, tracked, native).is_empty()
+        && simulated_removals(simulation)
+            .iter()
+            .all(|name| !needed.contains(canonical(name, native)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn planning_preserves_foreign_packages_and_merges_native_aliases() {
+        let installed = normalized_names(want(&["libfoo:i386"]), "amd64");
+        assert!(!installed.contains("libfoo"));
+        let requests = normalized_requests(
+            Requests::from([
+                ("libfoo".into(), set(&["o/a"])),
+                ("libfoo:amd64".into(), set(&["o/b"])),
+                ("libfoo:i386".into(), set(&["o/c"])),
+            ]),
+            "amd64",
+        );
+        assert_eq!(requests["libfoo"], set(&["o/a", "o/b"]));
+        assert_eq!(requests["libfoo:i386"], set(&["o/c"]));
+        let planned = plan(&requests, "o/a", &want(&["libfoo"]), &installed, &installed);
+        assert_eq!(planned.install, ["libfoo"]);
+        assert!(planned.release.is_empty());
+        let dropped = plan(&requests, "o/c", &[], &installed, &installed);
+        assert_eq!(dropped.release, ["libfoo:i386"]);
+        assert_eq!(dropped.requests["libfoo"], set(&["o/a", "o/b"]));
+        assert!(
+            crate::runner::missing_libraries(&normalized_names(
+                want(&[
+                    "libkrb5-3:i386",
+                    "zlib1g:i386",
+                    "libssl3:i386",
+                    "liblttng-ust1:i386",
+                    "libicu72:i386"
+                ]),
+                "amd64"
+            ))
+            .len()
+                == crate::runner::LIBRARIES.len()
+        );
+    }
+
+    #[test]
+    fn autoremove_preserves_another_repositories_requested_dependency() {
+        let requests = Requests::from([
+            ("jq".into(), set(&["o/app"])),
+            ("libjq1".into(), set(&["o/site"])),
+        ]);
+        let dropped = plan(
+            &requests,
+            "o/app",
+            &[],
+            &set(&["jq", "libjq1"]),
+            &set(&["jq", "libjq1"]),
+        );
+        assert_eq!(dropped.release, ["jq"]);
+        let simulation = "Purg jq [1]
+Remv libjq1:amd64 [1]
+";
+        assert!(!purge_is_safe(
+            simulation,
+            &["jq", "libjq1"],
+            "amd64",
+            &dropped.requests
+        ));
+        assert!(purge_is_safe(
+            simulation,
+            &["jq", "libjq1"],
+            "amd64",
+            &Requests::new()
+        ));
+        assert!(!purge_is_safe(simulation, &["jq"], "amd64", &Requests::new()));
+    }
 
     #[test]
     fn installed_listing() {

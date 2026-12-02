@@ -133,15 +133,13 @@ impl GitHub {
     /// The token owner's private repositories, most recently pushed first:
     /// those Runberth can connect.
     pub fn private_repositories(&self) -> Result<Vec<String>, String> {
-        let repositories: Vec<Repository> = self
-            .get("/user/repos?visibility=private&affiliation=owner&sort=pushed&per_page=30")?
+        private_repository_pages(|page| {
+            self.get(&format!(
+                "/user/repos?visibility=private&affiliation=owner&sort=pushed&per_page=100&page={page}"
+            ))?
             .into_json()
-            .map_err(|_| "Unexpected answer from GitHub".to_owned())?;
-        Ok(repositories
-            .into_iter()
-            .filter(|repository| !repository.archived)
-            .map(|repository| repository.full_name)
-            .collect())
+            .map_err(|_| "Unexpected answer from GitHub".to_owned())
+        })
     }
 
     /// Fails with what to do when the repository's default branch has no
@@ -184,6 +182,28 @@ impl GitHub {
         }
     }
 
+    /// Whether GitHub still has Runberth's runner for this repository.
+    pub fn runner_exists(&self, repo: &str) -> Result<bool, String> {
+        let name = format!("runberth-{}", repo.split_once('/').map_or(repo, |(_, name)| name));
+        let listing: serde_json::Value = self
+            .get(&format!("/repos/{repo}/actions/runners?name={name}&per_page=100"))?
+            .into_json()
+            .map_err(|_| "Unexpected answer from GitHub".to_owned())?;
+        let runners = listing["runners"]
+            .as_array()
+            .ok_or("Unexpected runner list from GitHub".to_owned())?;
+        let matches = runners
+            .iter()
+            .filter(|runner| runner["name"].as_str() == Some(name.as_str()))
+            .count();
+        if matches > 1 {
+            return Err(format!(
+                "Several GitHub runners named {name}; review them manually"
+            ));
+        }
+        Ok(matches == 1)
+    }
+
     pub fn jobs(&self, repo: &str, run: u64) -> Result<Vec<Job>, String> {
         let jobs: Jobs = self
             .get(&format!("/repos/{repo}/actions/runs/{run}/jobs?per_page=30"))?
@@ -193,9 +213,54 @@ impl GitHub {
     }
 }
 
+fn private_repository_pages(
+    mut fetch: impl FnMut(usize) -> Result<Vec<Repository>, String>,
+) -> Result<Vec<String>, String> {
+    let mut result = Vec::new();
+    for page in 1.. {
+        let repositories = fetch(page)?;
+        let last = repositories.len() < 100;
+        result.extend(
+            repositories
+                .into_iter()
+                .filter(|repository| !repository.archived)
+                .map(|repository| repository.full_name),
+        );
+        if last {
+            break;
+        }
+    }
+    Ok(result)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repository_pages_continue_past_archived_entries_and_propagate_errors() {
+        let mut pages = Vec::new();
+        let repos = private_repository_pages(|page| {
+            pages.push(page);
+            Ok(match page {
+                1 => (0..100)
+                    .map(|i| Repository {
+                        full_name: format!("owner/old-{i}"),
+                        archived: true,
+                    })
+                    .collect(),
+                2 => vec![Repository {
+                    full_name: "owner/available".into(),
+                    archived: false,
+                }],
+                _ => panic!("unexpected page"),
+            })
+        })
+        .unwrap();
+        assert_eq!(pages, vec![1, 2]);
+        assert_eq!(repos, vec!["owner/available"]);
+        assert!(private_repository_pages(|_| Err("offline".into())).is_err());
+    }
 
     #[test]
     fn runs_parse_from_the_api_shape() {

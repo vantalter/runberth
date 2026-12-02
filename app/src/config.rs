@@ -2,6 +2,8 @@
 //! apply without restarting the app.
 
 use std::fs;
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -20,7 +22,7 @@ const TEMPLATE: &str = r#"{
 }
 "#;
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, serde::Serialize, PartialEq, Eq)]
 pub struct Server {
     #[serde(default)]
     pub host: String,
@@ -101,6 +103,11 @@ impl Server {
             format!("{}@{}", self.user, self.host.trim())
         }
     }
+
+    /// Exact connection identity for operation recovery, including port and key.
+    pub fn identity(&self) -> String {
+        serde_json::to_string(self).expect("Server serializes")
+    }
 }
 
 impl Config {
@@ -161,6 +168,27 @@ pub fn settings_path() -> PathBuf {
     config_dir().join("settings.json")
 }
 
+/// Explicit CLI recovery after the owner inspected an interrupted remote
+/// operation. No server mutation is implied by removing the local guard.
+pub fn acknowledge_interrupted() -> Result<String, String> {
+    let path = config_dir().join("unverified-change");
+    acknowledge_interrupted_at(&path)
+}
+
+fn acknowledge_interrupted_at(path: &Path) -> Result<String, String> {
+    let record =
+        fs::read_to_string(path).map_err(|error| format!("Cannot read interrupted change: {error}"))?;
+    let label = record.splitn(3, '\n').nth(2).unwrap_or("the server").to_owned();
+    let journal = path.with_file_name("unfinished-change.json");
+    if let Err(error) = fs::remove_file(&journal) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            return Err(format!("Cannot clear operation journal: {error}"));
+        }
+    }
+    fs::remove_file(path).map_err(|error| format!("Cannot acknowledge interrupted change: {error}"))?;
+    Ok(label)
+}
+
 /// Reads the settings, writing the template first if there are none.
 pub fn load(path: &Path) -> Result<Config, String> {
     match fs::read_to_string(path) {
@@ -170,8 +198,30 @@ pub fn load(path: &Path) -> Result<Config, String> {
                 fs::create_dir_all(dir)
                     .map_err(|error| format!("Cannot create {}: {error}", dir.display()))?;
             }
-            fs::write(path, TEMPLATE).map_err(|error| format!("Cannot write {}: {error}", path.display()))?;
-            Config::parse(TEMPLATE)
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(|error| error.to_string())?
+                .as_nanos();
+            let temporary = path.with_extension(format!("new.{}.{nonce}", std::process::id()));
+            let result = (|| {
+                let mut file = fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&temporary)?;
+                file.write_all(TEMPLATE.as_bytes())?;
+                file.sync_all()?;
+                fs::hard_link(&temporary, path)
+            })();
+            let _ = fs::remove_file(&temporary);
+            match result {
+                Ok(()) => Config::parse(TEMPLATE),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Config::parse(
+                    &fs::read_to_string(path)
+                        .map_err(|error| format!("Cannot read {}: {error}", path.display()))?,
+                ),
+                Err(error) => Err(format!("Cannot write {}: {error}", path.display())),
+            }
         }
         Err(error) => Err(format!("Cannot read {}: {error}", path.display())),
     }
@@ -180,6 +230,20 @@ pub fn load(path: &Path) -> Result<Config, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manual_acknowledgment_removes_only_the_local_retry_guard() {
+        let dir = std::env::temp_dir().join(format!("runberth-ack-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("unverified-change");
+        let journal = dir.join("unfinished-change.json");
+        fs::write(&path, "repo:connect:o/r\nidentity\nubuntu@host").unwrap();
+        fs::write(&journal, "unfinished").unwrap();
+        assert_eq!(acknowledge_interrupted_at(&path).unwrap(), "ubuntu@host");
+        assert!(!path.exists());
+        assert!(!journal.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn the_template_has_no_server_yet() {
@@ -232,6 +296,14 @@ mod tests {
         assert!(!server("localhost", 2222).is_local());
         assert!(!server("192.0.2.1", 22).is_local());
         assert_eq!(server("192.0.2.1", 22).label(), "ubuntu@192.0.2.1");
+        let first = server("192.0.2.1", 22);
+        let mut changed = first.clone();
+        changed.port = 2222;
+        assert_eq!(changed.label(), first.label());
+        assert_ne!(changed.identity(), first.identity());
+        changed = first.clone();
+        changed.key = Some("~/.ssh/another".into());
+        assert_ne!(changed.identity(), first.identity());
     }
 
     #[test]

@@ -50,8 +50,8 @@ pub fn settings_status(json: &str) {
     unsafe { native_settings_status(json.as_ptr()) }
 }
 
-/// Thread-safe: opens the Activity window at one activity's card; macOS
-/// only, as Linux has no window.
+/// Thread-safe: opens the Activity window, with recent work or saying there
+/// is none; macOS only, as Linux has no window. `id` is unused for now.
 pub fn show_activity(id: u64) {
     unsafe { native_show_activity(id) }
 }

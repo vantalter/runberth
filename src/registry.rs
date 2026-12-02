@@ -168,12 +168,16 @@ impl Registry {
     }
 
     /// Forgets packages that were purged, so cleanup does not look for them.
-    pub fn forget_packages(&self, purged: &BTreeSet<String>) -> Result<()> {
+    pub fn forget_packages(&self, purged: &BTreeSet<String>, native: &str) -> Result<()> {
         let path = self.packages_path();
         let Some(mut all) = read_record::<Vec<String>>(&path)? else {
             return Ok(());
         };
-        all.retain(|package| !purged.contains(package.split(':').next().unwrap_or(package)));
+        let purged: BTreeSet<&str> = purged
+            .iter()
+            .map(|package| crate::packages::canonical(package, native))
+            .collect();
+        all.retain(|package| !purged.contains(crate::packages::canonical(package, native)));
         write_record(&path, &all)
     }
 
@@ -316,10 +320,28 @@ mod tests {
             .add_packages(&["gcc".into(), "cpp:amd64".into(), "git".into()])
             .unwrap();
         registry
-            .forget_packages(&BTreeSet::from(["gcc".to_owned(), "cpp".to_owned()]))
+            .forget_packages(&BTreeSet::from(["gcc".to_owned(), "cpp".to_owned()]), "amd64")
             .unwrap();
         let packages: Vec<String> = read_record(&registry.packages_path()).unwrap().unwrap();
         assert_eq!(packages, ["git"]);
+    }
+
+    #[test]
+    fn forgetting_native_packages_preserves_foreign_ownership() {
+        let (_temp, registry) = registry();
+        registry
+            .add_packages(&["libfoo:amd64".into(), "libfoo:i386".into(), "libbar".into()])
+            .unwrap();
+        registry
+            .forget_packages(&BTreeSet::from(["libfoo".into()]), "amd64")
+            .unwrap();
+        let left: Vec<String> = read_record(&registry.packages_path()).unwrap().unwrap();
+        assert_eq!(left, ["libbar", "libfoo:i386"]);
+        registry
+            .forget_packages(&BTreeSet::from(["libfoo:i386".into()]), "amd64")
+            .unwrap();
+        let left: Vec<String> = read_record(&registry.packages_path()).unwrap().unwrap();
+        assert_eq!(left, ["libbar"]);
     }
 
     #[test]

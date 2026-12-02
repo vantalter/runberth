@@ -4,16 +4,17 @@
 //! token on stdin to unregister the runners or an explicit assertion that
 //! they were already removed from GitHub.
 
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use crate::bail;
 use crate::error::{Context, Result};
-use crate::gate::{alive, try_lock};
+use crate::gate::try_lock;
 use crate::github::{API, Api};
 use crate::names::{runner_name, unit_name, valid_package, valid_repo};
 use crate::packages;
@@ -215,6 +216,32 @@ pub fn show_plan(inventory: &Inventory) -> Result<()> {
     Ok(())
 }
 
+/// Hash every resource and identity used by the cleanup plan. The desktop
+/// app sends this back on execute; an intervening management change then
+/// makes execution fail before removal starts.
+pub fn plan_fingerprint(inventory: &Inventory) -> Result<String> {
+    let runners: Vec<_> = inventory
+        .runners
+        .iter()
+        .map(|runner| {
+            serde_json::json!({
+                "entry": runner.entry,
+                "unit": runner.unit,
+                "agent_id": runner.agent_id,
+            })
+        })
+        .collect();
+    let state = serde_json::json!({
+        "runners": runners,
+        "swap": inventory.swap,
+        "packages": inventory.packages,
+        "dock": crate::dock::on_demand(),
+        "sudoers": sudoers_rule(),
+        "shared": has_shared_marker(&inventory.root)?,
+    });
+    Ok(format!("{:x}", Sha256::digest(state.to_string().as_bytes())))
+}
+
 /// Find a registration whose local .runner was never written or was lost.
 pub fn find_github_runner(api: &dyn Api, repo: &str) -> Result<Option<u64>> {
     let name = runner_name(repo);
@@ -382,16 +409,6 @@ fn remove_account(entry: &RunnerEntry) -> Result<()> {
     system::remove_tree(Path::new(&entry.home))
 }
 
-/// The PID of a lock helper holding the host lock for this runner's job.
-fn active_job(runner_id: &str) -> Option<i32> {
-    let lease = Path::new(paths::STATE_ROOT)
-        .join(runner_id)
-        .join(format!("{runner_id}.json"));
-    let lease: Value = serde_json::from_str(&fs::read_to_string(lease).ok()?).ok()?;
-    let pid = i32::try_from(lease["pid"].as_i64()?).ok()?;
-    alive(pid).then_some(pid)
-}
-
 /// Remove one connected repository's runner: its GitHub registration,
 /// service, account, home, and state. Runberth itself, other runners, swap,
 /// and packages stay. The registry record goes last, so an interrupted run
@@ -409,53 +426,120 @@ pub fn disconnect(repo: &str, api: Option<&dyn Api>, github_removed: bool) -> Re
         bail!("Provide a GitHub token on stdin or --github-removed");
     }
     let entry = &runner.entry;
-    if let Some(pid) = active_job(&entry.runner_id) {
-        bail!(
-            "A job is running on {repo}'s runner (lock helper {pid}); wait for it to finish, then run disconnect again"
-        );
+    let lock = lock_idle_job(Path::new(paths::LOCK_FILE), runner.unit.is_some())?;
+    if runner.unit.as_deref().is_some_and(crate::dock::worker_running) {
+        bail!("A job worker is starting on {repo}; wait for it to finish, then run disconnect again");
     }
     // The dock may hold a broker session for this runner; close it first.
     let dock_was_running = crate::dock::pause_dock()?;
-    println!(
-        "Disconnecting {repo}: service {}, user {}, home {}",
-        runner.unit.as_deref().unwrap_or("none"),
-        entry.user,
-        entry.home
-    );
-    use crate::progress::{DISCONNECT, step};
-    step(1, DISCONNECT, "Stopping the runner");
-    if let Some(unit) = &runner.unit {
-        system::run("systemctl", &["stop", unit])?;
+    let result = (|| {
+        if runner.unit.as_deref().is_some_and(crate::dock::worker_running) {
+            bail!("A job worker is starting on {repo}; wait for it to finish, then run disconnect again");
+        }
+        println!(
+            "Disconnecting {repo}: service {}, user {}, home {}",
+            runner.unit.as_deref().unwrap_or("none"),
+            entry.user,
+            entry.home
+        );
+        use crate::progress::{DISCONNECT, step};
+        // Withdraw the registration while the unit still exists. If GitHub
+        // rejects the request, its runner remains available when the dock
+        // resumes, and no service has been stopped yet.
+        step(1, DISCONNECT, "Removing its GitHub registration");
+        if let (false, Some(api)) = (github_removed, api) {
+            unregister(api, runner)?;
+        }
+        if runner.unit.as_deref().is_some_and(crate::dock::worker_running) {
+            bail!(
+                "A job worker appeared while disconnecting {repo}; leave its service running and retry later"
+            );
+        }
+        step(2, DISCONNECT, "Stopping the runner");
+        if let Some(unit) = &runner.unit {
+            system::run("systemctl", &["stop", unit])?;
+        }
+        step(3, DISCONNECT, "Removing its service and account");
+        if let Some(unit) = &runner.unit {
+            remove_service(unit)?;
+            system::run("systemctl", &["daemon-reload"])?;
+        }
+        remove_account(entry)?;
+        system::remove_tree(&Path::new(paths::STATE_ROOT).join(&entry.runner_id))?;
+        // Keep the runner record until its package requests are released.
+        // If apt fails, a second disconnect can finish the partial removal.
+        step(4, DISCONNECT, "Removing packages nothing needs");
+        let registry = crate::registry::Registry::host();
+        crate::packages::request(&registry, repo, &[])?.print(repo);
+        let record = inventory
+            .root
+            .join("runners")
+            .join(format!("{}.json", entry.runner_id));
+        system::remove_file_if_present(&record)?;
+        registry.set_manifest(repo, None)?;
+        Ok(())
+    })();
+    drop(lock);
+    let resumed = crate::dock::resume_dock(dock_was_running);
+    match (result, resumed) {
+        (Err(error), Err(resume)) => bail!("{error}; also could not restart the on-demand dock: {resume}"),
+        (Err(error), _) => return Err(error),
+        (Ok(()), Err(resume)) => return Err(resume),
+        (Ok(()), Ok(())) => {}
     }
-    step(2, DISCONNECT, "Removing its GitHub registration");
-    if let (false, Some(api)) = (github_removed, api) {
-        unregister(api, runner)?;
-    }
-    step(3, DISCONNECT, "Removing its service and account");
-    if let Some(unit) = &runner.unit {
-        remove_service(unit)?;
-        system::run("systemctl", &["daemon-reload"])?;
-    }
-    remove_account(entry)?;
-    system::remove_tree(&Path::new(paths::STATE_ROOT).join(&entry.runner_id))?;
-    let record = inventory
-        .root
-        .join("runners")
-        .join(format!("{}.json", entry.runner_id));
-    system::remove_file_if_present(&record)?;
-    crate::dock::resume_dock(dock_was_running)?;
-    // Its packages go once no other repository or the host needs them. The
-    // runner is already gone, so a failure here only leaves packages behind
-    // for cleanup.
-    step(4, DISCONNECT, "Removing packages nothing needs");
-    let registry = crate::registry::Registry::host();
-    match crate::packages::request(&registry, repo, &[]) {
-        Ok(report) => report.print(repo),
-        Err(error) => eprintln!("Left {repo}'s packages installed: {error}"),
-    }
-    registry.set_manifest(repo, None)?;
     println!("Disconnected {repo}. Remove .github/runberth.json there if it should not reconnect.");
     Ok(())
+}
+
+/// How long a change waits for a running build to release the job lock.
+pub const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+pub fn lock_idle_job(path: &Path, services_exist: bool) -> Result<Option<File>> {
+    lock_idle_job_within(path, services_exist, LOCK_WAIT)
+}
+
+pub fn lock_idle_job_within(
+    path: &Path,
+    services_exist: bool,
+    wait: std::time::Duration,
+) -> Result<Option<File>> {
+    if system::present(path) {
+        if system::is_symlink(path) {
+            bail!("Job lock is a symlink: {}", path.display());
+        }
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .context(path.display())?;
+        // Another repository's build holds it: wait for that build rather
+        // than fail at once, saying so, as builds take minutes.
+        let started = std::time::Instant::now();
+        let mut said = false;
+        while !try_lock(lock.as_raw_fd())? {
+            if started.elapsed() >= wait {
+                bail!(
+                    "A job lock is still held: a build has run for more than {} minutes; try again after it finishes",
+                    wait.as_secs() / 60
+                );
+            }
+            if !said {
+                println!("Waiting for a running build to finish before changing the server");
+                said = true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500).min(wait));
+        }
+        Ok(Some(lock))
+    } else if services_exist {
+        // As after a reboot of a server installed before the lock was
+        // recreated at boot: `runberth update` restores it.
+        bail!(
+            "Job lock {} is missing while runner services exist; run `runberth update` to restore it",
+            path.display()
+        );
+    } else {
+        Ok(None)
+    }
 }
 
 pub fn execute(inventory: &Inventory, api: Option<&dyn Api>, github_removed: bool) -> Result<()> {
@@ -474,49 +558,84 @@ pub fn execute(inventory: &Inventory, api: Option<&dyn Api>, github_removed: boo
         bail!("Provide a GitHub token on stdin or --github-removed");
     }
 
-    // The dock holds broker sessions and starts runners: stop and remove it
-    // before anything else.
-    // Each step says what it does before it starts: the desktop app shows
-    // these lines while a cleanup of several minutes runs.
-    use crate::progress::{CLEANUP, step};
-    step(1, CLEANUP, "Stopping the on-demand dock");
-    if crate::dock::on_demand() {
-        system::run("systemctl", &["disable", "--now", crate::dock::DOCK_UNIT])?;
-        system::remove_file_if_present(&crate::dock::unit_path())?;
-        system::run("systemctl", &["daemon-reload"])?;
-    }
-
-    // Stop all jobs before removing registrations and files. Never execute a
-    // user-writable svc.sh as root; use the verified systemd unit names.
-    step(2, CLEANUP, "Stopping the runners");
+    // Hold the job gate before touching any service. Stopping a runner uses
+    // KillMode=control-group and would otherwise kill an active job before
+    // the old, later lock check could observe it.
+    let lock = lock_idle_job(
+        Path::new(paths::LOCK_FILE),
+        inventory.runners.iter().any(|runner| runner.unit.is_some()),
+    )?;
     for unit in inventory
         .runners
         .iter()
         .filter_map(|runner| runner.unit.as_deref())
     {
-        system::run("systemctl", &["stop", unit])?;
-    }
-    let lock_path = Path::new(paths::LOCK_FILE);
-    let lock = if lock_path.exists() {
-        let lock = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(lock_path)
-            .context(lock_path.display())?;
-        if !try_lock(lock.as_raw_fd())? {
-            bail!("A job lock is still held; inspect running builds");
+        if crate::dock::worker_running(unit) {
+            bail!("A job worker is starting in {unit}; wait for it to finish before cleanup");
         }
-        Some(lock)
-    } else {
-        None
-    };
+    }
 
-    step(3, CLEANUP, "Removing the runners' GitHub registrations");
-    if let (false, Some(api)) = (github_removed, api) {
-        for runner in &inventory.runners {
-            unregister(api, runner)?;
+    // The dock holds broker sessions and starts runners: stop and remove it
+    // before anything else.
+    // Each step says what it does before it starts: the desktop app shows
+    // these lines while a cleanup of several minutes runs.
+    use crate::dock::Services;
+    use crate::progress::{CLEANUP, step};
+    step(1, CLEANUP, "Closing the on-demand sessions");
+    let dock_was_running = crate::dock::pause_dock()?;
+    // Undoes steps 1 and 2: the runners that were running start again, and
+    // the dock resumes, so a refusal leaves every repository as it was.
+    let restore = |stopped: &[&str]| -> Result<()> {
+        for unit in stopped {
+            crate::dock::Systemd.start(unit)?;
+        }
+        crate::dock::resume_dock(dock_was_running)
+    };
+    // Stop every runner before removing anything: once stopped, none can
+    // take a new job, so a worker that appears here leaves nothing changed.
+    step(2, CLEANUP, "Stopping the runners");
+    let mut stopped = Vec::new();
+    for unit in inventory
+        .runners
+        .iter()
+        .filter_map(|runner| runner.unit.as_deref())
+    {
+        if crate::dock::worker_running(unit) {
+            let refused = format!("A job worker appeared in {unit}; retry cleanup after it finishes");
+            if let Err(resume) = restore(&stopped) {
+                bail!("{refused}; also could not restart the runners: {resume}");
+            }
+            bail!("{refused}");
+        }
+        let was_active = crate::dock::Systemd.is_active(unit);
+        system::run("systemctl", &["stop", unit])?;
+        if was_active {
+            stopped.push(unit);
         }
     }
+    // Keep services and the dock configuration intact until GitHub accepts
+    // removal. A rejected token must not switch every repository offline.
+    let unregister_result = (|| {
+        if let (false, Some(api)) = (github_removed, api) {
+            for runner in &inventory.runners {
+                unregister(api, runner)?;
+            }
+        }
+        Ok(())
+    })();
+    if let Err(error) = unregister_result {
+        if let Err(resume) = restore(&stopped) {
+            bail!("{error}; also could not restart the runners: {resume}");
+        }
+        return Err(error);
+    }
+    // Only now, with the registrations gone, the dock itself goes.
+    if crate::dock::on_demand() {
+        system::run("systemctl", &["disable", "--now", crate::dock::DOCK_UNIT])?;
+        system::remove_file_if_present(&crate::dock::unit_path())?;
+        system::run("systemctl", &["daemon-reload"])?;
+    }
+    step(3, CLEANUP, "Removing runner services");
     for unit in inventory
         .runners
         .iter()
@@ -551,6 +670,7 @@ pub fn execute(inventory: &Inventory, api: Option<&dyn Api>, github_removed: boo
     drop(lock);
     if shared {
         system::remove_tree(Path::new(paths::LOCK_DIR))?;
+        system::remove_file_if_present(Path::new(paths::LOCK_TMPFILES))?;
         if system::group_id(paths::RUNNER_GROUP)?.is_some() {
             system::run("groupdel", &[paths::RUNNER_GROUP])?;
         }
@@ -572,6 +692,53 @@ mod tests {
     const REPO_URL: &str = "https://api.github.com/repos/vantalter/example";
     const LIST_URL: &str =
         "https://api.github.com/repos/vantalter/example/actions/runners?name=runberth-example&per_page=100";
+
+    #[test]
+    fn busy_job_blocks_cleanup_before_any_service_is_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("host.lock");
+        let held = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        assert!(try_lock(held.as_raw_fd()).unwrap());
+        assert!(
+            lock_idle_job_within(&path, true, std::time::Duration::ZERO)
+                .unwrap_err()
+                .0
+                .contains("job lock is still held")
+        );
+        // A build that ends during the wait lets the change go ahead.
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            drop(held);
+        });
+        assert!(
+            lock_idle_job_within(&path, true, std::time::Duration::from_secs(10))
+                .unwrap()
+                .is_some()
+        );
+        releaser.join().unwrap();
+        assert!(lock_idle_job(&path, true).unwrap().is_some());
+        assert!(lock_idle_job(&dir.path().join("missing"), true).is_err());
+    }
+
+    #[test]
+    fn plan_fingerprint_changes_with_managed_resources() {
+        let root = tempfile::tempdir().unwrap();
+        let mut inventory = Inventory {
+            root: root.path().to_owned(),
+            runners: Vec::new(),
+            swap: None,
+            packages: Vec::new(),
+        };
+        let original = plan_fingerprint(&inventory).unwrap();
+        assert_eq!(original.len(), 64);
+        inventory.packages.push("gcc".into());
+        assert_ne!(plan_fingerprint(&inventory).unwrap(), original);
+    }
 
     #[test]
     fn only_runberths_sudo_rule_is_recognized() {

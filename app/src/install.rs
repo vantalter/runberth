@@ -25,9 +25,19 @@ fn asset(machine: &str) -> Result<&'static str, String> {
     }
 }
 const RELEASES: &str = "https://github.com/vantalter/runberth/releases/download";
-/// The repository whose manifests name this host, as in config/host.json.
-const RUNBERTH_REPOSITORY: &str = "vantalter/runberth";
 const DEFAULT_LABEL: &str = "runberth-ci";
+/// Set only by the desktop app for a management operation it has already
+/// started. Both attempts must use the same server even if settings change.
+pub const TARGET_ENV: &str = "RUNBERTH_INSTALL_TARGET";
+
+fn selected_server(config: &config::Config, pinned: Option<&str>) -> Result<Server, String> {
+    match pinned {
+        Some(value) => {
+            serde_json::from_str::<Server>(value).map_err(|_| "Invalid pinned install target".to_owned())
+        }
+        None => config.server().cloned().ok_or("No server set".to_owned()),
+    }
+}
 
 pub const USAGE: &str = "Usage: runberth install [options]
        runberth update [--version TAG | --binary PATH] [--accept-new-host-key]
@@ -110,9 +120,9 @@ pub fn parse(args: &[&str]) -> Result<Options, String> {
             "--label" => {
                 install_only("--label")?;
                 let label = value()?;
-                plain(label, "-_.")
+                plain(label, "-_")
                     .then_some(())
-                    .ok_or("--label must be a plain runner label")?;
+                    .ok_or("--label must contain only ASCII letters, digits, hyphens, or underscores")?;
                 options.label = Some(label.to_owned());
             }
             "--swap" => {
@@ -378,7 +388,7 @@ fn host_config(options: &Options, config: &config::Config) -> Option<String> {
 /// installed config before it updates.
 fn host_json(owner: &str, label: &str) -> String {
     format!(
-        "{{\n  \"version\": 1,\n  \"owner\": \"{owner}\",\n  \"runberth\": \"{RUNBERTH_REPOSITORY}\",\n  \"runner_label\": \"{label}\"\n}}\n"
+        "{{\n  \"version\": 1,\n  \"owner\": \"{owner}\",\n  \"runberth\": \"{owner}/runberth\",\n  \"runner_label\": \"{label}\"\n}}\n"
     )
 }
 
@@ -393,15 +403,20 @@ fn status_error(what: &str, status: std::io::Result<std::process::ExitStatus>) -
 pub fn run(options: &Options) -> Result<(), String> {
     let path = config::settings_path();
     let config = config::load(&path)?;
-    let server = config.server().ok_or_else(|| {
-        format!(
-            "No server set: choose Settings… in the Runberth app, or edit {}",
-            path.display()
-        )
+    let pinned = std::env::var(TARGET_ENV).ok();
+    let server = selected_server(&config, pinned.as_deref()).map_err(|error| {
+        if error == "No server set" {
+            format!(
+                "No server set: choose Settings… in the Runberth app, or edit {}",
+                path.display()
+            )
+        } else {
+            error
+        }
     })?;
-    let user = account(server);
+    let user = account(&server);
     let socket = server::socket_dir();
-    let mut options_ssh = server::options(server, socket.as_deref());
+    let mut options_ssh = server::options(&server, socket.as_deref());
     // BatchMode stays on: keys only. The host key must be known unless trusted now.
     options_ssh.extend([
         "-o".into(),
@@ -546,6 +561,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_pinned_install_target_overrides_later_settings() {
+        let config = config::Config::parse(r#"{"server":{"host":"new.example"}}"#).unwrap();
+        let original = r#"{"host":"old.example","user":"ubuntu","port":2222,"key":null}"#;
+        let selected = selected_server(&config, Some(original)).unwrap();
+        assert_eq!(selected.host, "old.example");
+        assert_eq!(selected.port, 2222);
+        assert_eq!(selected_server(&config, None).unwrap().host, "new.example");
+        assert!(selected_server(&config, Some("broken")).is_err());
+    }
+
+    #[test]
     fn options_parse_with_plain_values_only() {
         let install = parse(&[
             "install",
@@ -615,6 +641,34 @@ mod tests {
         let repository =
             std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../config/host.json")).unwrap();
         assert_eq!(host_json("vantalter", "runberth-ci"), repository);
+    }
+
+    #[test]
+    fn generated_install_configs_are_accepted_by_the_server() {
+        for owner in ["someone-else", "vantalter"] {
+            for label in ["runberth-ci", "private_CI-2"] {
+                let options = parse(&["install", "--owner", owner, "--label", label]).unwrap();
+                let config = runberth::host::HostConfig::parse(&host_json(
+                    options.owner.as_deref().unwrap(),
+                    options.label.as_deref().unwrap(),
+                ))
+                .unwrap();
+                assert_eq!(config.owner, owner);
+                assert_eq!(config.runberth, format!("{owner}/runberth"));
+                assert_eq!(config.runner_label, label);
+            }
+        }
+    }
+
+    #[test]
+    fn installer_label_validation_matches_the_server() {
+        for label in ["ci.private", "", "a b", "ci/one", "café", "ci", "CI_2-prod"] {
+            assert_eq!(
+                parse(&["install", "--label", label]).is_ok(),
+                runberth::names::valid_label(label),
+                "{label:?}"
+            );
+        }
     }
 
     #[test]

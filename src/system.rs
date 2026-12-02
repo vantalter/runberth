@@ -3,6 +3,7 @@
 use std::ffi::{CStr, CString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
@@ -25,6 +26,24 @@ pub fn require_root(usage: &str) -> Result<()> {
         bail!("Run with sudo: sudo {usage}");
     }
     Ok(())
+}
+
+/// Serializes host management commands, including cleanup's plan check and
+/// execution. The lock lives in tmpfs and disappears on reboot.
+pub fn management_lock() -> Result<File> {
+    let path = Path::new("/run/lock/runberth-management.lock");
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .context(path.display())?;
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err(io::Error::last_os_error()).context(path.display());
+    }
+    Ok(file)
 }
 
 pub fn is_symlink(path: &Path) -> bool {

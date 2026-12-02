@@ -25,6 +25,8 @@ jobs:
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: Test
         run: cargo test --locked
+      - name: Release version stamping
+        run: python3 tests/release_version.py
       - name: Shell scripts
         run: shellcheck scripts/*.sh app/scripts/*.sh app/macos/build-rust.sh
 
@@ -64,6 +66,8 @@ jobs:
         run: cargo clippy -p runberth-app --locked --all-targets -- -D warnings
       - name: Test
         run: cargo test -p runberth-app --locked
+      - name: Settings construction and state transitions
+        run: sh app/tests/settings_macos.sh
       - name: App bundle
         run: |
           app/scripts/build-macos-app.sh

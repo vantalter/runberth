@@ -28,6 +28,9 @@ static void emit(NSString *kind, NSString *value) {
 @property dispatch_source_t interruptSignal;
 /* SPUStandardUpdaterController when Sparkle is present, otherwise nil. */
 @property id updaterController;
+/* An update Sparkle has ready, waiting to install and relaunch until the
+ * change to the server under way ends. */
+@property(copy) void (^postponedUpdate)(void);
 /* The icon state from Rust, and the spinner's turn while jobs run. */
 @property NSString *iconState;
 @property CGFloat spin;
@@ -184,16 +187,15 @@ static NSTabViewItem *pane(NSString *title, NSImage *image, NSView *content) {
     NSView *view = [[NSView alloc] init];
     content.translatesAutoresizingMaskIntoConstraints = NO;
     [view addSubview:content];
+    // Centred at the top: every tab shares the window's size, which the
+    // largest sets, so a smaller one leaves space below, never stretched.
     [NSLayoutConstraint activateConstraints:@[
         [content.topAnchor constraintEqualToAnchor:view.topAnchor constant:20],
         [content.leadingAnchor constraintGreaterThanOrEqualToAnchor:view.leadingAnchor constant:30],
         [content.centerXAnchor constraintEqualToAnchor:view.centerXAnchor],
-        [content.bottomAnchor constraintEqualToAnchor:view.bottomAnchor constant:-20],
-        [view.widthAnchor constraintEqualToConstant:540],
+        [content.bottomAnchor constraintLessThanOrEqualToAnchor:view.bottomAnchor constant:-20],
     ]];
     controller.view = view;
-    [view layoutSubtreeIfNeeded];
-    controller.preferredContentSize = view.fittingSize;
     NSTabViewItem *item = [NSTabViewItem tabViewItemWithViewController:controller];
     item.image = image;
     return item;
@@ -217,14 +219,31 @@ static NSTextField *statusLine(CGFloat width) {
     return label;
 }
 
-/* The app's signal colours: red (#FA9891) for destructive buttons,
- * warnings, errors, and failed work. */
-static NSColor *appRed(void) {
-    return [NSColor colorWithSRGBRed:250 / 255.0 green:152 / 255.0 blue:145 / 255.0 alpha:1];
+/* The app's state colours, one shade for light mode and one for dark, each
+ * readable as text and icons on the window's background: green for work
+ * that ended well, red for errors, failures, and destructive actions, and
+ * amber for warnings and advice. */
+static NSColor *adaptiveColor(unsigned light, unsigned dark) {
+    return [NSColor colorWithName:nil
+                  dynamicProvider:^NSColor *(NSAppearance *appearance) {
+                    BOOL isDark = [appearance bestMatchFromAppearancesWithNames:@[
+                        NSAppearanceNameAqua, NSAppearanceNameDarkAqua
+                    ]] == NSAppearanceNameDarkAqua;
+                    unsigned rgb = isDark ? dark : light;
+                    return [NSColor colorWithSRGBRed:(rgb >> 16 & 0xff) / 255.0
+                                               green:(rgb >> 8 & 0xff) / 255.0
+                                                blue:(rgb & 0xff) / 255.0
+                                               alpha:1];
+                  }];
 }
-/* Green (#ADE392) for work that ended well and output still arriving. */
-static NSColor *successGreen(void) {
-    return [NSColor colorWithSRGBRed:173 / 255.0 green:227 / 255.0 blue:146 / 255.0 alpha:1];
+static NSColor *successColor(void) {
+    return adaptiveColor(0x176B37, 0x8BDF9C);
+}
+static NSColor *errorColor(void) {
+    return adaptiveColor(0xA51D24, 0xFF9B96);
+}
+static NSColor *warningColor(void) {
+    return adaptiveColor(0x85500A, 0xFFD080);
 }
 
 static void setStatus(NSTextField *label, NSString *text, BOOL ok) {
@@ -237,7 +256,7 @@ static void setStatus(NSTextField *label, NSString *text, BOOL ok) {
     // A space keeps the line's height while it is empty.
     label.stringValue = text.length ? text : @" ";
     label.toolTip = text.length ? text : nil;
-    label.textColor = ok ? NSColor.secondaryLabelColor : appRed();
+    label.textColor = ok ? NSColor.secondaryLabelColor : errorColor();
 }
 
 /* The Activity window: an entry for each piece of work, running or
@@ -252,6 +271,17 @@ static NSString *elapsedClock(long seconds) {
     if (seconds >= 3600)
         return [NSString stringWithFormat:@"%ld:%02ld:%02ld", seconds / 3600, seconds / 60 % 60, seconds % 60];
     return [NSString stringWithFormat:@"%02ld:%02ld", seconds / 60, seconds % 60];
+}
+
+/* "1 minute, 4 seconds", for VoiceOver, which reads "01:04" poorly. */
+static NSString *spokenDuration(long seconds) {
+    static NSDateComponentsFormatter *formatter;
+    if (!formatter) {
+        formatter = [[NSDateComponentsFormatter alloc] init];
+        formatter.unitsStyle = NSDateComponentsFormatterUnitsStyleFull;
+        formatter.allowedUnits = NSCalendarUnitHour | NSCalendarUnitMinute | NSCalendarUnitSecond;
+    }
+    return [formatter stringFromTimeInterval:MAX(seconds, 0)] ?: @"";
 }
 
 /* A rounded box, drawn in the system's colours in light and dark mode. */
@@ -273,18 +303,6 @@ static NSBox *ruleLine(void) {
     return line;
 }
 
-/* Advice in the output, as `Recommendation: …`: amber, darker in light mode
- * so it reads on the log's grey. */
-static NSColor *adviceColor(void) {
-    return [NSColor colorWithName:nil
-                  dynamicProvider:^NSColor *(NSAppearance *appearance) {
-                    BOOL dark = [appearance bestMatchFromAppearancesWithNames:@[
-                        NSAppearanceNameAqua, NSAppearanceNameDarkAqua
-                    ]] == NSAppearanceNameDarkAqua;
-                    return dark ? NSColor.systemOrangeColor
-                                : [NSColor colorWithSRGBRed:160 / 255.0 green:100 / 255.0 blue:20 / 255.0 alpha:1];
-                  }];
-}
 
 /* A thin turning ring, the spinner of work under way. It holds still with
  * Reduce Motion on. */
@@ -323,6 +341,16 @@ static NSColor *adviceColor(void) {
 - (void)viewDidChangeEffectiveAppearance {
     [super viewDidChangeEffectiveAppearance];
     [self updateColor];
+}
+/* For VoiceOver, an indeterminate progress indicator. */
+- (BOOL)isAccessibilityElement {
+    return !self.hidden;
+}
+- (NSAccessibilityRole)accessibilityRole {
+    return NSAccessibilityProgressIndicatorRole;
+}
+- (NSString *)accessibilityLabel {
+    return @"In progress";
 }
 - (void)setSpinning:(BOOL)spinning {
     if (_spinning == spinning && (!spinning || [self.ring animationForKey:@"turn"]))
@@ -410,8 +438,11 @@ static NSString *shortTitle(NSString *title) {
 /* When it started, ended, and last printed, in seconds since the epoch;
  * ended is nil while it runs, and the timer ticks on its own. */
 @property NSNumber *started, *ended, *heard;
-/* How the work ended, for the footer's dot. */
-@property BOOL succeeded;
+/* How the work ended, for the footer's dot: succeeded, or ended with a
+ * next step to take, which is neither a success nor an error. */
+@property BOOL succeeded, notice;
+/* Whether it ran when last shown, so its end is announced once. */
+@property BOOL wasRunning;
 /* The activity it shows, to restyle the log when its text size changes. */
 @property NSDictionary *activity;
 /* Called when the entry's height changes, so the window fits it. */
@@ -488,6 +519,7 @@ static NSString *shortTitle(NSString *title) {
         self.disclosure.title = @"";
         self.disclosure.target = self;
         self.disclosure.action = @selector(toggle:);
+        self.disclosure.accessibilityLabel = @"Operation details";
         self.detailsButton = [NSButton buttonWithTitle:@"Operation details" target:self action:@selector(toggleByTitle:)];
         self.detailsButton.bordered = NO;
         self.detailsButton.font = [NSFont systemFontOfSize:13 weight:NSFontWeightMedium];
@@ -544,6 +576,8 @@ static NSString *shortTitle(NSString *title) {
             [self.dot.heightAnchor constraintEqualToConstant:6],
         ]];
         self.status = textLabel(11, NSFontWeightRegular, NSColor.secondaryLabelColor);
+        // The dot repeats the words beside it.
+        self.dot.accessibilityElement = NO;
         self.footer = stackOf(@[ self.dot, self.status ],
                             NSUserInterfaceLayoutOrientationHorizontal, NSLayoutAttributeCenterY, 6);
         self.footer.hidden = YES;
@@ -618,16 +652,18 @@ static NSString *shortTitle(NSString *title) {
     long now = (long)NSDate.date.timeIntervalSince1970;
     long end = self.ended ? self.ended.longValue : now;
     self.timer.stringValue = elapsedClock(end - self.started.longValue);
+    self.timer.accessibilityLabel = [NSString
+        stringWithFormat:@"%@ %@", self.ended ? @"Took" : @"Elapsed", spokenDuration(end - self.started.longValue)];
     NSColor *dot = NSColor.tertiaryLabelColor;
     NSString *status;
     if (self.ended) {
         status = self.succeeded ? @"Completed" : @"Failed";
-        dot = self.succeeded ? successGreen() : appRed();
+        dot = self.notice ? NSColor.tertiaryLabelColor : self.succeeded ? successColor() : errorColor();
     } else if (!self.heard) {
         status = @"Waiting for output";
-    } else if (now - self.heard.longValue < 5) {
+    } else if (now - self.heard.longValue < 3) {
         status = @"Receiving output";
-        dot = successGreen();
+        dot = successColor();
     } else {
         // Quiet is not failure: a long package install prints little.
         status = [NSString stringWithFormat:@"No new output for %@", elapsedClock(now - self.heard.longValue)];
@@ -673,12 +709,12 @@ static NSString *shortTitle(NSString *title) {
             else
                 color = NSColor.secondaryLabelColor;
         } else if ([lower hasPrefix:@"warning"]) {
-            color = adviceColor();
+            color = warningColor();
             weight = NSFontWeightMedium;
         } else if ([line hasPrefix:@"Recommendation"]) {
-            color = adviceColor();
+            color = warningColor();
         } else if ([lower hasPrefix:@"error"] || [line hasPrefix:@"✗"]) {
-            color = appRed();
+            color = errorColor();
         }
         NSString *piece = [NSString stringWithFormat:@"%@%@", text.length ? @"\n" : @"", line];
         [text appendAttributedString:[[NSAttributedString alloc]
@@ -695,7 +731,9 @@ static NSString *shortTitle(NSString *title) {
                                          initWithString:piece
                                              attributes:@{
                                                  NSFontAttributeName : [NSFont monospacedSystemFontOfSize:size weight:NSFontWeightSemibold],
-                                                 NSForegroundColorAttributeName : ok ? successGreen() : appRed(),
+                                                 NSForegroundColorAttributeName : self.notice ? NSColor.labelColor
+                                                                                 : ok      ? successColor()
+                                                                                           : errorColor(),
                                                  NSParagraphStyleAttributeName : plain,
                                              }]];
     }
@@ -712,6 +750,8 @@ static NSString *shortTitle(NSString *title) {
     BOOL running = [activity[@"running"] boolValue];
     BOOL ok = [activity[@"ok"] boolValue];
     self.succeeded = ok;
+    BOOL notice = [activity[@"notice"] boolValue];
+    self.notice = notice;
     NSArray *progress = [activity[@"progress"] isKindOfClass:NSArray.class] ? activity[@"progress"] : nil;
 
     // Running: what it does. Ended: how, with the detail beneath, from a
@@ -741,10 +781,21 @@ static NSString *shortTitle(NSString *title) {
 
     self.spinner.spinning = running;
     self.icon.hidden = running;
+    // Its end, said once by VoiceOver, not every second it runs.
+    if (self.wasRunning && !running)
+        NSAccessibilityPostNotificationWithUserInfo(NSApp.mainWindow ?: (id)self.view,
+                                                    NSAccessibilityAnnouncementRequestedNotification, @{
+                                                        NSAccessibilityAnnouncementKey : activity[@"result"] ?: title,
+                                                        NSAccessibilityPriorityKey : @(NSAccessibilityPriorityHigh),
+                                                    });
+    self.wasRunning = running;
     if (!running) {
-        self.icon.image = [NSImage imageWithSystemSymbolName:ok ? @"checkmark.circle.fill" : @"xmark.circle.fill"
-                                    accessibilityDescription:ok ? @"Done" : @"Failed"];
-        self.icon.contentTintColor = ok ? successGreen() : appRed();
+        // A notice, as a reachable server without Runberth, is information
+        // with a next step: neither a check nor a cross.
+        NSString *symbol = notice ? @"info.circle.fill" : ok ? @"checkmark.circle.fill" : @"xmark.circle.fill";
+        self.icon.image = [NSImage imageWithSystemSymbolName:symbol
+                                    accessibilityDescription:notice ? @"Information" : ok ? @"Done" : @"Failed"];
+        self.icon.contentTintColor = notice ? NSColor.controlAccentColor : ok ? successColor() : errorColor();
     }
 
     // The steps finished fill the bar: on the third of seven, two sevenths,
@@ -758,18 +809,24 @@ static NSString *shortTitle(NSString *title) {
         self.bar.doubleValue = ([progress[0] doubleValue] - 1) / [progress[1] doubleValue];
         NSString *step = activity[@"step"] ?: @"";
         self.stepName.stringValue = step.length ? [step stringByAppendingString:@"…"] : @"";
+        self.stepName.font = [NSFont systemFontOfSize:12];
         self.stepName.textColor = NSColor.secondaryLabelColor;
         self.stepCount.stringValue = [NSString stringWithFormat:@"Step %@ of %@", progress[0], progress[1]];
+        // The bar measures finished steps; said as the step under way.
+        self.bar.accessibilityValueDescription = self.stepCount.stringValue;
     } else {
         self.stepName.stringValue = reason;
-        self.stepName.textColor = ok ? NSColor.secondaryLabelColor : appRed();
+        self.stepName.textColor = ok ? NSColor.secondaryLabelColor : errorColor();
+        // A reason is read, not glanced at: a size up from a step's name.
+        self.stepName.font = [NSFont systemFontOfSize:13];
     }
     self.stepName.toolTip = self.stepName.stringValue.length ? self.stepName.stringValue : nil;
     self.progress.hidden = !stepped && reason.length == 0;
 
     // The log, kept at its newest line unless scrolled back to read.
     NSString *tail = activity[@"tail"] ?: @"";
-    NSString *ending = running ? @"" : [NSString stringWithFormat:@"%@ %@ · took %@", ok ? @"✓" : @"✗",
+    NSString *ending = running ? @"" : [NSString stringWithFormat:@"%@ %@ · took %@",
+                                                                   notice ? @"ⓘ" : ok ? @"✓" : @"✗",
                                                                    activity[@"result"] ?: @"", self.timer.stringValue];
     NSString *shown = [NSString stringWithFormat:@"%@\n%@\n%@", tail, ending, progress ?: @""];
     if (![self.shownOutput isEqualToString:shown]) {
@@ -808,8 +865,6 @@ static NSString *shortTitle(NSString *title) {
 @property NSTextField *empty;
 @property NSMutableDictionary<NSNumber *, ActivityEntry *> *entries;
 @property NSArray<NSDictionary *> *activities;
-/* Work Settings just started, by its key: the window opens when it shows. */
-@property NSString *awaited;
 /* Ticks the running entries' timers each second while the window shows. */
 @property NSTimer *clock;
 /* The height the entries asked for last; the window refits only when it
@@ -822,7 +877,7 @@ static NSString *shortTitle(NSString *title) {
 @implementation ActivityWindow
 - (void)build {
     self.entries = [NSMutableDictionary dictionary];
-    self.empty = [NSTextField labelWithString:@"No work in the last few minutes."];
+    self.empty = [NSTextField labelWithString:@"No recent activity"];
     self.empty.textColor = NSColor.secondaryLabelColor;
     self.list = stackOf(@[ self.empty ], NSUserInterfaceLayoutOrientationVertical, NSLayoutAttributeCenterX, 16);
     self.list.distribution = NSStackViewDistributionFill;
@@ -845,6 +900,8 @@ static NSString *shortTitle(NSString *title) {
                                                 backing:NSBackingStoreBuffered
                                                   defer:YES];
     self.window.title = @"Runberth Activity";
+    // Tab moves through the disclosures, Copy logs, and the logs in order.
+    self.window.autorecalculatesKeyViewLoop = YES;
     self.window.contentView = content;
     self.window.releasedWhenClosed = NO;
     self.window.delegate = self;
@@ -882,15 +939,6 @@ static NSString *shortTitle(NSString *title) {
 }
 - (void)update:(NSArray<NSDictionary *> *)activities {
     self.activities = activities;
-    if (self.awaited) {
-        for (NSDictionary *activity in activities) {
-            if ([activity[@"running"] boolValue] && [activity[@"key"] isEqualToString:self.awaited]) {
-                self.awaited = nil;
-                [self showActivity:activity[@"id"]];
-                return;
-            }
-        }
-    }
     if (self.window.visible)
         [self redraw];
 }
@@ -987,11 +1035,25 @@ static ActivityWindow *activityWindow(void) {
     return shared;
 }
 
-/* Clean Up…, red with white text so it cannot pass for an ordinary
- * button, in a red panel. While cleanup is unavailable, as on a server
- * without Runberth, the button is the standard disabled one and the panel,
- * its icon, and its heading turn grey, so nothing faint stays red. */
+/* Whether work that changes the server runs: an install or update, a
+ * cleanup, or a repository's connect, disconnect, or sync. */
+static BOOL changeRunning(void) {
+    for (NSDictionary *activity in activityWindow().activities) {
+        NSString *key = activity[@"key"];
+        if ([activity[@"running"] boolValue] &&
+            ([key isEqualToString:@"install"] || [key isEqualToString:@"cleanup"] || [key hasPrefix:@"repo:"]))
+            return YES;
+    }
+    return NO;
+}
+
+/* Remove Runberth…, a destructive button filled red, in a red-edged panel. While
+ * cleanup is unavailable, as on a server without Runberth, the button is
+ * disabled and the panel and its icon turn grey; the text stays readable,
+ * with the reason beneath it. */
 @interface CleanupButton : NSButton
+/* Its title, kept when it is redrawn in red or not. */
+@property(copy) NSString *label;
 @property(weak) NSBox *panel;
 @property(weak) NSImageView *icon;
 @property(weak) NSTextField *heading;
@@ -1001,8 +1063,8 @@ static ActivityWindow *activityWindow(void) {
     [super setEnabled:enabled];
     [self restyle];
 }
-/* An inactive window draws no button colour, so white text there would
- * vanish on the grey: the title is white only while the red shows. */
+/* An inactive window draws no button colour, so a title meant for the red
+ * would vanish on the grey: it follows the window's state. */
 - (void)viewDidMoveToWindow {
     [super viewDidMoveToWindow];
     [NSNotificationCenter.defaultCenter removeObserver:self];
@@ -1021,20 +1083,88 @@ static ActivityWindow *activityWindow(void) {
 - (void)dealloc {
     [NSNotificationCenter.defaultCenter removeObserver:self];
 }
+/* Filled with the warning mark's red while cleanup is available: white
+ * text on the dark red of light mode, near-black on the light red of dark
+ * mode, either way readable. */
 - (void)restyle {
     BOOL enabled = self.enabled;
-    BOOL red = enabled && self.window.keyWindow;
     self.hasDestructiveAction = enabled;
-    self.bezelColor = enabled ? appRed() : nil;
-    NSDictionary *attributes = red ? @{NSForegroundColorAttributeName : NSColor.whiteColor,
-                                       NSFontAttributeName : self.font}
+    self.bezelColor = enabled ? errorColor() : nil;
+    NSColor *onRed = [NSColor colorWithName:nil
+                            dynamicProvider:^NSColor *(NSAppearance *appearance) {
+                              BOOL dark = [appearance bestMatchFromAppearancesWithNames:@[
+                                  NSAppearanceNameAqua, NSAppearanceNameDarkAqua
+                              ]] == NSAppearanceNameDarkAqua;
+                              return dark ? [NSColor colorWithWhite:0.1 alpha:1] : NSColor.whiteColor;
+                            }];
+    BOOL red = enabled && self.window.keyWindow;
+    NSDictionary *attributes = red ? @{NSForegroundColorAttributeName : onRed, NSFontAttributeName : self.font}
                                    : @{NSFontAttributeName : self.font};
-    self.attributedTitle = [[NSAttributedString alloc] initWithString:@"Clean Up…" attributes:attributes];
-    NSColor *tint = enabled ? appRed() : NSColor.tertiaryLabelColor;
-    self.panel.fillColor = enabled ? [tint colorWithAlphaComponent:0.12] : NSColor.quaternaryLabelColor;
-    self.panel.borderColor = enabled ? [tint colorWithAlphaComponent:0.5] : NSColor.separatorColor;
+    self.attributedTitle = [[NSAttributedString alloc] initWithString:self.label ?: self.title attributes:attributes];
+    NSColor *tint = enabled ? errorColor() : NSColor.tertiaryLabelColor;
+    self.panel.fillColor = enabled ? [tint colorWithAlphaComponent:0.07] : NSColor.quaternaryLabelColor;
+    self.panel.borderColor = enabled ? [tint colorWithAlphaComponent:0.35] : NSColor.separatorColor;
     self.icon.contentTintColor = tint;
-    self.heading.textColor = enabled ? NSColor.labelColor : NSColor.secondaryLabelColor;
+}
+@end
+
+/* The plan, grouped: each group's name, then what it removes, so the
+ * user can review every resource before confirming. */
+static NSAttributedString *planSummary(NSArray<NSDictionary *> *groups) {
+    NSMutableAttributedString *text = [[NSMutableAttributedString alloc] init];
+    // "•", a tab, then the text, which wrapped lines line up with.
+    NSMutableParagraphStyle *item = [[NSMutableParagraphStyle alloc] init];
+    item.tabStops = @[ [[NSTextTab alloc] initWithTextAlignment:NSTextAlignmentLeft location:14 options:@{}] ];
+    item.defaultTabInterval = 14;
+    item.firstLineHeadIndent = 0;
+    item.headIndent = 14;
+    item.paragraphSpacing = 2;
+    NSMutableParagraphStyle *heading = [[NSMutableParagraphStyle alloc] init];
+    heading.paragraphSpacingBefore = 8;
+    heading.paragraphSpacing = 3;
+    for (NSDictionary *group in groups) {
+        NSString *title = group[@"title"];
+        BOOL kept = [title isEqualToString:@"Not removed"];
+        [text appendAttributedString:[[NSAttributedString alloc]
+                                         initWithString:[NSString stringWithFormat:@"%@%@\n", text.length ? @"" : @"", title]
+                                             attributes:@{
+                                                 NSFontAttributeName : [NSFont systemFontOfSize:12 weight:NSFontWeightSemibold],
+                                                 NSForegroundColorAttributeName : NSColor.labelColor,
+                                                 NSParagraphStyleAttributeName : text.length ? heading : item,
+                                             }]];
+        for (NSString *entry in group[@"items"])
+            [text appendAttributedString:[[NSAttributedString alloc]
+                                             initWithString:[NSString stringWithFormat:@"•\t%@\n", entry]
+                                                 attributes:@{
+                                                     NSFontAttributeName : [NSFont systemFontOfSize:12],
+                                                     NSForegroundColorAttributeName :
+                                                         kept ? NSColor.secondaryLabelColor : NSColor.labelColor,
+                                                     NSParagraphStyleAttributeName : item,
+                                                 }]];
+    }
+    return text;
+}
+
+/* A scrolling, selectable text view of a fixed size, for the sheet. */
+static NSScrollView *readingView(CGFloat height) {
+    NSScrollView *scroll = [NSTextView scrollableTextView];
+    scroll.borderType = NSBezelBorder;
+    NSTextView *text = scroll.documentView;
+    text.editable = NO;
+    text.textContainerInset = NSMakeSize(6, 6);
+    [NSLayoutConstraint activateConstraints:@[
+        [scroll.widthAnchor constraintEqualToConstant:460],
+        [scroll.heightAnchor constraintEqualToConstant:height],
+    ]];
+    return scroll;
+}
+
+/* A sheet that Escape cancels, with Cancel also the Return default. */
+@interface CleanupSheet : NSWindow
+@end
+@implementation CleanupSheet
+- (void)cancelOperation:(id)sender {
+    [self.sheetParent endSheet:self returnCode:NSModalResponseCancel];
 }
 @end
 
@@ -1051,10 +1181,12 @@ static ActivityWindow *activityWindow(void) {
 /* The rows that only Sparkle can fill: the check interval and last check. */
 @property NSArray<NSGridRow *> *sparkleRows;
 @property NSTextField *tokenState, *loginNote, *version, *settingsPath;
-/* Install Runberth…, enabled unless the server is known to have Runberth. */
+/* Under the token field while a token command overrides the stored token. */
+@property NSTextField *tokenSource;
+@property BOOL tokenStored;
+/* Install Runberth… on a server without Runberth, Update Server… on one
+ * with it; see refreshServer. */
 @property NSButton *installButton;
-/* Whether the server has Runberth: 1 yes, 0 no, -1 not known. */
-@property int serverInstalled;
 /* The install options in their sheet. */
 @property NSPopUpButton *installSwap;
 @property NSButton *installOnDemand;
@@ -1071,11 +1203,29 @@ static ActivityWindow *activityWindow(void) {
 @property NSButton *commandLineButton;
 
 @property NSButton *cleanupButton;
+/* In the cleanup sheet: the raw plan's disclosure, and what opens it. */
+@property NSButton *rawPlanDisclosure;
+@property(copy) void (^rawPlanToggle)(BOOL open);
 /* Whether an install or a cleanup runs, which keeps its button off. */
 @property BOOL installRunning, cleanupRunning;
-/* A settings error, such as a host that is not one, under the Server
- * form until an edit fixes it. */
+/* Under the Server form's buttons: a symbol, a line, and Show Activity…
+ * while an install or cleanup runs. */
 @property NSTextField *errorLine;
+@property NSTextField *connectionTitle, *connectionSubtitle, *connectionDetails;
+@property NSBox *connectionPanel;
+@property NSButton *testButton, *detailsButton;
+@property NSBox *cleanupDivider;
+/* The divider and the reason, shown together when cleanup is unavailable. */
+@property NSStackView *cleanupWhy;
+@property NSImageView *statusIcon;
+@property NSButton *statusAction;
+/* A settings error, such as a host that is not one, until an edit fixes
+ * it; it comes first on that line. */
+@property NSString *settingsError;
+/* What the server last said, from Rust: {"state", "version", "detail"}. */
+@property NSDictionary *serverState;
+/* Under the cleanup panel's bullets, why it is unavailable. */
+@property NSTextField *cleanupReason;
 /* The activities Rust sent last, for the buttons they keep off. */
 @property NSArray<NSDictionary *> *activities;
 @property NSTimer *saveTimer;
@@ -1088,31 +1238,98 @@ static ActivityWindow *activityWindow(void) {
     self.port = textField(@"22", 70, self);
     self.key = textField(@"~/.ssh/id_ed25519", 260, self);
     NSTextField *keyNote = noteLabel();
-    keyNote.stringValue = @"Leave empty to use your SSH agent and ~/.ssh/config. For localhost on port 22 "
-                          @"the app runs Runberth on this computer, without SSH. The server's host key "
-                          @"must already be known: connect once with ssh first.";
+    keyNote.stringValue = @"Leave empty to use your SSH agent and configuration.";
+    // The rest of the SSH details, on request.
+    NSButton *keyHelp = [[NSButton alloc] init];
+    keyHelp.bezelStyle = NSBezelStyleHelpButton;
+    keyHelp.title = @"";
+    keyHelp.target = self;
+    keyHelp.action = @selector(showKeyHelp:);
+    keyHelp.toolTip = @"About SSH keys, host keys, and localhost";
+    keyHelp.accessibilityLabel = @"SSH key help";
     self.installButton = pushButton(@"Install Runberth…", self, @selector(installRunberth:));
-    self.errorLine = statusLine(360);
+    self.testButton = pushButton(@"Test Connection", tray, @selector(testConnection:));
+    self.statusIcon = [[NSImageView alloc] init];
+    self.statusIcon.symbolConfiguration =
+        [NSImageSymbolConfiguration configurationWithPointSize:26 weight:NSFontWeightSemibold];
+    self.statusIcon.accessibilityElement = NO;
+    self.connectionTitle = [NSTextField wrappingLabelWithString:@"Checking the server…"];
+    self.connectionTitle.font = [NSFont systemFontOfSize:16 weight:NSFontWeightSemibold];
+    self.connectionSubtitle = [NSTextField wrappingLabelWithString:@""];
+    self.connectionSubtitle.textColor = NSColor.secondaryLabelColor;
+    self.errorLine = [NSTextField wrappingLabelWithString:@""];
+    self.connectionDetails = [NSTextField wrappingLabelWithString:@""];
+    self.connectionDetails.font = [NSFont monospacedSystemFontOfSize:11 weight:NSFontWeightRegular];
+    self.connectionDetails.selectable = YES;
+    self.connectionDetails.hidden = YES;
+    self.detailsButton = [NSButton checkboxWithTitle:@"Show Details" target:self action:@selector(toggleConnectionDetails:)];
+    self.detailsButton.buttonType = NSButtonTypeOnOff;
+    self.detailsButton.imagePosition = NSImageLeading;
+    self.detailsButton.bordered = NO;
+    // The two chevrons differ in height by a point: one height fits both,
+    // so opening and closing the details never shifts the window.
+    CGFloat chevronHeight = 0;
+    for (NSString *name in @[ @"chevron.down", @"chevron.right" ]) {
+        self.detailsButton.image = symbol(name, nil);
+        chevronHeight = MAX(chevronHeight, ceil(self.detailsButton.fittingSize.height));
+    }
+    [self.detailsButton.heightAnchor constraintEqualToConstant:chevronHeight].active = YES;
+    self.statusAction = [NSButton buttonWithTitle:@"Show Activity…" target:self action:@selector(openActivity:)];
+    self.statusAction.bordered = NO;
+    self.statusAction.contentTintColor = NSColor.linkColor;
+    self.statusAction.hidden = YES;
+    NSStackView *words = column(@[self.connectionTitle, self.connectionSubtitle, self.errorLine,
+                                   self.detailsButton, self.connectionDetails, self.statusAction]);
+    for (NSTextField *label in @[self.connectionTitle, self.connectionSubtitle, self.errorLine, self.connectionDetails]) {
+        label.preferredMaxLayoutWidth = 320;
+        [label.widthAnchor constraintEqualToConstant:320].active = YES;
+    }
+    // One above the other, the same width: the panel, and so the window,
+    // stays narrow.
+    NSStackView *actions = column(@[self.testButton, self.installButton]);
+    actions.spacing = 8;
+    [self.installButton.widthAnchor constraintEqualToAnchor:self.testButton.widthAnchor].active = YES;
+    [actions setContentHuggingPriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
+    NSView *actionSpacer = [[NSView alloc] init];
+    [actionSpacer setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
+    NSStackView *statusRow = row(@[self.statusIcon, words, actionSpacer, actions]);
+    statusRow.alignment = NSLayoutAttributeTop;
+    statusRow.spacing = 12;
+    self.connectionPanel = [[NSBox alloc] init];
+    self.connectionPanel.boxType = NSBoxCustom;
+    self.connectionPanel.titlePosition = NSNoTitle;
+    self.connectionPanel.borderWidth = 1;
+    self.connectionPanel.cornerRadius = 10;
+    self.connectionPanel.contentViewMargins = NSZeroSize;
+    statusRow.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.connectionPanel.contentView addSubview:statusRow];
+    [NSLayoutConstraint activateConstraints:@[
+        [statusRow.topAnchor constraintEqualToAnchor:self.connectionPanel.contentView.topAnchor constant:16],
+        [statusRow.bottomAnchor constraintEqualToAnchor:self.connectionPanel.contentView.bottomAnchor constant:-16],
+        [statusRow.leadingAnchor constraintEqualToAnchor:self.connectionPanel.contentView.leadingAnchor constant:16],
+        [statusRow.trailingAnchor constraintEqualToAnchor:self.connectionPanel.contentView.trailingAnchor constant:-16],
+        [self.statusIcon.widthAnchor constraintEqualToConstant:28],
+        [self.statusIcon.heightAnchor constraintEqualToConstant:28],
+    ]];
     NSGridView *grid = form(@[
         @[ @"Host:", self.host ],
         @[ @"User:", self.user ],
         @[ @"Port:", self.port ],
         @[ @"SSH key:", column(@[ row(@[ self.key, pushButton(@"Choose…", self, @selector(chooseKey:)) ]),
-                                  keyNote ]) ],
-        NSNull.null,
-        @[ @"", row(@[ pushButton(@"Test Connection", tray, @selector(testConnection:)), self.installButton ]) ],
-        @[ @"", self.errorLine ],
+                                  row(@[ keyNote, keyHelp ]) ]) ],
     ]);
-    NSBox *line = [[NSBox alloc] init];
-    line.boxType = NSBoxSeparator;
     NSView *cleanup = [self cleanupSection];
-    NSStackView *stack = column(@[ grid, line, cleanup ]);
-    stack.spacing = 18;
-    // The line and the cleanup section span the form, so the red button's
-    // right edge lines up with the Choose… button's.
+    NSStackView *stack = column(@[ grid, self.connectionPanel, cleanup ]);
+    stack.spacing = 16;
+    // The form centred above the wider panels, as the other tabs centre
+    // theirs.
+    stack.alignment = NSLayoutAttributeCenterX;
+    // A grid has no width of its own and would stretch to the panels', its
+    // label column taking the slack: it takes the width its rows need.
+    [grid.widthAnchor constraintEqualToConstant:ceil(grid.fittingSize.width)].active = YES;
     [NSLayoutConstraint activateConstraints:@[
-        [line.widthAnchor constraintEqualToAnchor:grid.widthAnchor],
-        [cleanup.widthAnchor constraintEqualToAnchor:grid.widthAnchor],
+        [self.connectionPanel.widthAnchor constraintEqualToAnchor:cleanup.widthAnchor],
+        [self.connectionPanel.widthAnchor constraintEqualToConstant:560],
     ]];
     return stack;
 }
@@ -1125,8 +1342,8 @@ static ActivityWindow *activityWindow(void) {
                                      accessibilityDescription:@"Warning"]];
     icon.symbolConfiguration = [NSImageSymbolConfiguration configurationWithPointSize:17
                                                                                weight:NSFontWeightSemibold];
-    icon.contentTintColor = appRed();
-    NSTextField *warning = [NSTextField labelWithString:@"Warning: This action is destructive."];
+    icon.contentTintColor = errorColor();
+    NSTextField *warning = [NSTextField labelWithString:@"Remove Runberth from the server"];
     warning.font = [NSFont systemFontOfSize:NSFont.systemFontSize weight:NSFontWeightSemibold];
     NSStackView *heading = row(@[ icon, warning ]);
     heading.spacing = 10;
@@ -1135,12 +1352,30 @@ static ActivityWindow *activityWindow(void) {
              @"Removes every runner and its GitHub registration.",
              @"Deletes runner accounts and caches.",
              @"Removes the packages and swap Runberth added.",
+             @"Can't be undone.",
          ]) {
         NSTextField *bullet = [NSTextField labelWithString:[@"•  " stringByAppendingString:removed]];
         bullet.font = [NSFont systemFontOfSize:12];
         bullet.textColor = NSColor.secondaryLabelColor;
         [lines addObject:bullet];
     }
+    // Why Remove Runberth… is unavailable, when it is.
+    self.cleanupReason = [NSTextField wrappingLabelWithString:@""];
+    self.cleanupReason.font = [NSFont systemFontOfSize:12];
+    self.cleanupReason.textColor = NSColor.secondaryLabelColor;
+    self.cleanupReason.preferredMaxLayoutWidth = 300;
+    self.cleanupDivider = [[NSBox alloc] init];
+    self.cleanupDivider.boxType = NSBoxSeparator;
+    // The line and the reason as one group with fixed widths, hidden as a
+    // whole: hidden, it takes no room, and shown, neither collapses.
+    NSStackView *why = column(@[ self.cleanupDivider, self.cleanupReason ]);
+    why.spacing = 8;
+    [NSLayoutConstraint activateConstraints:@[
+        [self.cleanupReason.widthAnchor constraintEqualToConstant:300],
+        [self.cleanupDivider.widthAnchor constraintEqualToConstant:300],
+    ]];
+    self.cleanupWhy = why;
+    [lines addObject:why];
     NSStackView *text = column(lines);
     text.spacing = 5;
     [text setCustomSpacing:8 afterView:heading];
@@ -1148,7 +1383,10 @@ static ActivityWindow *activityWindow(void) {
     for (NSView *view in [lines subarrayWithRange:NSMakeRange(1, lines.count - 1)])
         [view.leadingAnchor constraintEqualToAnchor:warning.leadingAnchor].active = YES;
 
+    // The same words as the sheet's button: the ellipsis says this one asks
+    // first.
     CleanupButton *button = [CleanupButton buttonWithTitle:@"Clean Up…" target:self action:@selector(cleanup:)];
+    button.label = @"Clean Up…";
     button.bezelStyle = NSBezelStyleRounded;
     self.cleanupButton = button;
     [self.cleanupButton setContentHuggingPriority:NSLayoutPriorityRequired
@@ -1181,6 +1419,7 @@ static ActivityWindow *activityWindow(void) {
     button.icon = icon;
     button.heading = warning;
     button.enabled = YES;
+    self.cleanupWhy.hidden = YES;
     return panel;
 }
 /* Stands in for a stored token in the token field, which shows it as dots;
@@ -1198,15 +1437,24 @@ static NSString *const StoredTokenMask = @"••••••••••••�
     self.removeTokenButton = pushButton(@"Remove Token", self, @selector(removeToken:));
     self.removeTokenButton.enabled = NO;
     NSTextField *tokenNote = noteLabel();
-    tokenNote.stringValue = @"Showing runs needs Actions: Read. Connecting and disconnecting repositories "
-                            @"also needs Administration: Read and write, and Contents: Read. A classic "
-                            @"token with the repo scope covers both. It is kept in your login keychain.";
+    tokenNote.stringValue = @"Needs Actions: Read for runs, plus Administration: Read and write and "
+                            @"Contents: Read to connect repositories. Kept in your login keychain.";
+    NSButton *learnMore = [NSButton buttonWithTitle:@"Learn More…" target:self action:@selector(openTokenHelp:)];
+    learnMore.bordered = NO;
+    learnMore.font = [NSFont systemFontOfSize:NSFont.smallSystemFontSize];
+    learnMore.contentTintColor = NSColor.linkColor;
+    // Which token the app uses, when the command overrides a stored one.
+    self.tokenSource = noteLabel();
+    self.tokenSource.hidden = YES;
     self.tokenCommand = textField(@"gh auth token --user NAME", 260, self);
     NSTextField *commandNote = noteLabel();
     commandNote.stringValue = @"Optional. When set, the app runs this command for the token instead of "
                               @"reading the keychain.";
+    NSStackView *notes = column(@[ tokenNote, learnMore ]);
+    notes.spacing = 0;
     return form(@[
-        @[ @"Token:", column(@[ row(@[ self.token, self.saveTokenButton ]), self.tokenState, tokenNote ]) ],
+        @[ @"Token:", column(@[ row(@[ self.token, self.saveTokenButton ]), self.tokenState, self.tokenSource,
+                                notes ]) ],
         @[ @"", row(@[ pushButton(@"Create a Token…", self, @selector(createToken:)), self.removeTokenButton ]) ],
         NSNull.null,
         @[ @"Token command:", column(@[ self.tokenCommand, commandNote ]) ],
@@ -1227,13 +1475,17 @@ static NSString *const StoredTokenMask = @"••••••••••••�
     // Selectable, so the path can be copied.
     self.settingsPath = noteLabel();
     self.settingsPath.selectable = YES;
+    self.settingsPath.lineBreakMode = NSLineBreakByTruncatingMiddle;
+    self.settingsPath.maximumNumberOfLines = 1;
+    NSButton *reveal = pushButton(@"Show in Finder", self, @selector(revealFile:));
     return form(@[
         @[ @"Refresh every:", row(@[ self.interval, [NSTextField labelWithString:@"seconds"] ]) ],
         @[ @"Notifications:", [self notificationPermission] ],
         @[ @"Startup:", column(@[ self.loginBox, self.loginNote ]) ],
         @[ @"Command line:", [self commandLineTool] ],
         NSNull.null,
-        @[ @"Settings file:", column(@[ pushButton(@"Open settings.json", self, @selector(openFile:)), self.settingsPath ]) ],
+        @[ @"Settings file:", column(@[ row(@[ pushButton(@"Open settings.json", self, @selector(openFile:)), reveal ]),
+                                        self.settingsPath ]) ],
     ]);
 }
 - (id)updater {
@@ -1253,13 +1505,16 @@ static NSString *const StoredTokenMask = @"••••••••••••�
     self.lastChecked = [NSTextField labelWithString:@""];
     self.checkNow = pushButton(@"Check Now…", self, @selector(checkNow:));
     self.version = [NSTextField labelWithString:@""];
+    // This tab updates the app; the server has its own.
+    NSTextField *serverNote = noteLabel();
+    serverNote.stringValue = @"This app's version. Update Server… in the Server tab updates the server.";
     NSGridView *grid = form(@[
-        @[ @"Software Update:", self.updatesBox ],
+        @[ @"App updates:", self.updatesBox ],
         @[ @"", self.checkInterval ],
         @[ @"Last checked:", self.lastChecked ],
         @[ @"", self.checkNow ],
         NSNull.null,
-        @[ @"Version:", self.version ],
+        @[ @"Version:", column(@[ self.version, serverNote ]) ],
     ]);
     // Without Sparkle, the app checks daily and keeps no check history.
     self.sparkleRows = @[ [grid rowAtIndex:1], [grid rowAtIndex:2] ];
@@ -1317,8 +1572,11 @@ static NSString *const StoredTokenMask = @"••••••••••••�
     // A problem goes to GitHub's bug report form, prefilled by the app.
     NSBox *line = [[NSBox alloc] init];
     line.boxType = NSBoxSeparator;
-    NSTextField *problem = [NSTextField labelWithString:@"Something not working?"];
-    NSStackView *report = row(@[ problem, pushButton(@"Report a Problem…", self, @selector(reportProblem:)) ]);
+    NSTextField *problem = [NSTextField labelWithString:@"Need help?"];
+    NSStackView *report = row(@[
+        problem, pushButton(@"Documentation…", self, @selector(openDocumentation:)),
+        pushButton(@"Report a Problem…", self, @selector(reportProblem:))
+    ]);
     report.alignment = NSLayoutAttributeCenterY;
     NSStackView *stack = column(@[ free, ask, choices, line, report ]);
     stack.spacing = 16;
@@ -1327,6 +1585,10 @@ static NSString *const StoredTokenMask = @"••••••••••••�
     [choices.widthAnchor constraintEqualToConstant:380].active = YES;
     [line.widthAnchor constraintEqualToConstant:400].active = YES;
     return stack;
+}
+- (void)openDocumentation:(id)sender {
+    [NSWorkspace.sharedWorkspace
+        openURL:[NSURL URLWithString:@"https://github.com/vantalter/runberth/blob/main/docs/desktop-app.md"]];
 }
 - (void)reportProblem:(id)sender {
     emit(@"report", @"");
@@ -1422,7 +1684,7 @@ static NSString *const CommandLinePath = @"/usr/local/bin/runberth";
     else
         setStatus(self.commandLineStatus, @"Adds /usr/local/bin/runberth, linked to this app", YES);
 }
-/* While an install or a cleanup runs, its button stays off. */
+/* The work under way, which keeps the Server tab's buttons off. */
 - (void)showActivities:(NSArray<NSDictionary *> *)activities {
     self.activities = activities;
     BOOL installing = NO, cleaning = NO;
@@ -1432,17 +1694,229 @@ static NSString *const CommandLinePath = @"/usr/local/bin/runberth";
         installing |= [activity[@"key"] isEqualToString:@"install"];
         cleaning |= [activity[@"key"] isEqualToString:@"cleanup"];
     }
-    // Back on when it ends, unless the server does not need it.
-    if (self.installRunning && !installing)
-        self.installButton.enabled = self.serverInstalled != 1;
-    if (self.cleanupRunning && !cleaning)
-        self.cleanupButton.enabled = self.serverInstalled != 0;
     self.installRunning = installing;
     self.cleanupRunning = cleaning;
-    if (installing)
-        self.installButton.enabled = NO;
-    if (cleaning)
-        self.cleanupButton.enabled = NO;
+    [self refreshServer];
+}
+- (BOOL)serverStateMatchesFields {
+    NSDictionary *connection = self.serverState[@"connection"];
+    if (![connection isKindOfClass:NSDictionary.class])
+        return NO;
+    NSCharacterSet *space = NSCharacterSet.whitespaceAndNewlineCharacterSet;
+    NSString *key = [connection[@"key"] isKindOfClass:NSString.class] ? connection[@"key"] : @"";
+    NSString *port = [self.port.stringValue stringByTrimmingCharactersInSet:space];
+    if (!port.length || [port rangeOfCharacterFromSet:[[NSCharacterSet characterSetWithCharactersInString:@"0123456789"] invertedSet]].location != NSNotFound)
+        return NO;
+    return [connection[@"host"] isEqualToString:[self.host.stringValue stringByTrimmingCharactersInSet:space]] &&
+        [connection[@"user"] isEqualToString:[self.user.stringValue stringByTrimmingCharactersInSet:space]] &&
+        [connection[@"port"] integerValue] == self.port.integerValue &&
+        [key isEqualToString:[self.key.stringValue stringByTrimmingCharactersInSet:space]];
+}
+- (BOOL)serverHasRunberth {
+    NSString *state = [self serverStateMatchesFields] ? self.serverState[@"state"] : nil;
+    return [state isEqualToString:@"installed"] || [state isEqualToString:@"unavailable"];
+}
+- (void)showServerLine:(NSString *)text kind:(NSString *)kind symbol:(NSString *)symbol color:(NSColor *)color activity:(BOOL)activity {
+    BOOL failed = [kind isEqualToString:@"unreachable"];
+    BOOL installed = [kind isEqualToString:@"installed"];
+    BOOL absent = [kind isEqualToString:@"absent"];
+    BOOL unavailable = [kind isEqualToString:@"unavailable"];
+    NSString *host = self.host.stringValue ?: @"";
+    NSString *user = self.user.stringValue ?: @"";
+    NSString *address = [NSString stringWithFormat:@"%@@%@", user, host];
+    NSString *port = self.port.stringValue;
+    if (port.length && ![port isEqualToString:@"22"])
+        address = [address stringByAppendingFormat:@":%@", port];
+    self.connectionTitle.stringValue = failed ? @"Couldn’t connect to the server"
+        : installed ? @"Installed on the server" : absent ? @"Connected to the server"
+        : unavailable ? @"Connected · Runberth status unavailable" : text;
+    self.connectionSubtitle.stringValue = absent
+        ? [@"Runberth is not installed yet · " stringByAppendingString:address]
+        : installed && [self.serverState[@"version"] length]
+            ? [NSString stringWithFormat:@"Runberth %@ · %@", self.serverState[@"version"], address] : address;
+    self.errorLine.stringValue = failed || unavailable ? text : @"";
+    self.errorLine.textColor = unavailable ? warningColor() : errorColor();
+    self.errorLine.hidden = !failed && !unavailable;
+    NSString *details = text;
+    if (failed) {
+        for (NSString *reason in @[@"Host key verification failed.", @"Permission denied", @"Connection refused",
+                                   @"Connection timed out", @"Could not resolve hostname"]) {
+            if ([text localizedCaseInsensitiveContainsString:reason]) {
+                self.errorLine.stringValue = reason;
+                break;
+            }
+        }
+    }
+    if (![self.connectionDetails.stringValue isEqualToString:details]) {
+        self.detailsButton.state = NSControlStateValueOff;
+    }
+    self.connectionDetails.stringValue = details;
+    self.detailsButton.hidden = !failed && !unavailable;
+    self.connectionDetails.hidden = (!failed && !unavailable) || self.detailsButton.state != NSControlStateValueOn;
+    self.detailsButton.image = [NSImage imageWithSystemSymbolName:self.connectionDetails.hidden ? @"chevron.right" : @"chevron.down"
+                                       accessibilityDescription:nil];
+    self.statusIcon.image = symbol ? [NSImage imageWithSystemSymbolName:symbol accessibilityDescription:nil] : nil;
+    NSColor *tint = color ?: NSColor.secondaryLabelColor;
+    self.statusIcon.contentTintColor = tint;
+    self.connectionPanel.fillColor = [tint colorWithAlphaComponent:0.07];
+    self.connectionPanel.borderColor = [tint colorWithAlphaComponent:0.3];
+    self.statusAction.hidden = !activity;
+    self.testButton.title = failed ? @"Test Again" : @"Test Connection";
+}
+- (void)toggleConnectionDetails:(NSButton *)sender {
+    self.connectionDetails.hidden = sender.state != NSControlStateValueOn;
+    sender.image = symbol(self.connectionDetails.hidden ? @"chevron.right" : @"chevron.down", nil);
+    [self resizeServerPane];
+}
+/* One size for every tab, the largest tab's, so switching tabs never
+ * resizes the window; called again when the Server tab's content changes
+ * height, as its error details open or close. */
+- (void)resizeServerPane {
+    NSTabViewController *tabs = (NSTabViewController *)self.window.contentViewController;
+    if (![tabs isKindOfClass:NSTabViewController.class])
+        return;
+    NSSize size = NSZeroSize;
+    for (NSTabViewItem *item in tabs.tabViewItems) {
+        // Measured from each tab's content, as its view keeps the size it
+        // was last given.
+        NSView *content = item.viewController.view.subviews.firstObject;
+        [content layoutSubtreeIfNeeded];
+        NSSize fitting = content.fittingSize;
+        // In steps of 4 points: a tab's text measures a point taller once
+        // it has been on screen, which must not move the window.
+        size.width = MAX(size.width, ceil(fitting.width) + 60);
+        size.height = MAX(size.height, ceil(fitting.height / 4) * 4 + 40);
+    }
+    for (NSTabViewItem *item in tabs.tabViewItems)
+        item.viewController.preferredContentSize = size;
+    if (!self.window)
+        return;
+    // The window's content takes that size, keeping its top edge.
+    NSRect frame = self.window.frame;
+    NSRect content = [self.window contentRectForFrameRect:frame];
+    if (fabs(NSWidth(content) - size.width) < 0.5 && fabs(NSHeight(content) - size.height) < 0.5)
+        return;
+    content.size = size;
+    NSRect fitted = [self.window frameRectForContentRect:content];
+    fitted.origin.y = NSMaxY(frame) - NSHeight(fitted);
+    fitted.origin.x = NSMinX(frame);
+    [self.window setFrame:fitted display:YES animate:NO];
+}
+/* Render the explicit result for these connection fields. A settings error
+ * or active operation takes precedence; test outcomes stay in Activity. */
+- (void)refreshServer {
+    BOOL current = [self serverStateMatchesFields];
+    NSString *state = current ? self.serverState[@"state"] : self.host.stringValue.length ? @"checking" : @"none";
+    NSString *detail = self.serverState[@"detail"] ?: @"";
+    NSDictionary *running = nil;
+    for (NSDictionary *activity in self.activities)
+        if ([activity[@"running"] boolValue])
+            running = activity;
+
+    if (self.settingsError.length) {
+        [self showServerLine:self.settingsError kind:@"settings-error"
+                      symbol:@"exclamationmark.triangle.fill"
+                       color:errorColor()
+                    activity:NO];
+    } else if (running) {
+        NSString *key = running[@"key"];
+        BOOL mutation = [key isEqualToString:@"install"] || [key isEqualToString:@"cleanup"];
+        [self showServerLine:[NSString stringWithFormat:@"%@…", running[@"title"]] kind:@"working"
+                      symbol:@"clock"
+                       color:NSColor.secondaryLabelColor
+                    activity:mutation];
+    } else if ([state isEqualToString:@"installed"]) {
+        [self showServerLine:[NSString stringWithFormat:@"Installed · Runberth %@", self.serverState[@"version"]] kind:@"installed"
+                      symbol:@"checkmark.circle.fill"
+                       color:successColor()
+                    activity:NO];
+    } else if ([state isEqualToString:@"absent"]) {
+        [self showServerLine:@"Connected · Runberth is not installed" kind:@"absent"
+                      symbol:@"info.circle.fill"
+                       color:NSColor.controlAccentColor
+                    activity:NO];
+    } else if ([state isEqualToString:@"unavailable"]) {
+        [self showServerLine:[@"Runberth status unavailable: " stringByAppendingString:detail] kind:@"unavailable"
+                      symbol:@"exclamationmark.triangle.fill"
+                       color:warningColor()
+                    activity:NO];
+    } else if ([state isEqualToString:@"unreachable"]) {
+        [self showServerLine:[@"Unreachable: " stringByAppendingString:detail] kind:@"unreachable"
+                      symbol:@"xmark.circle.fill"
+                       color:errorColor()
+                    activity:NO];
+    } else if ([state isEqualToString:@"none"]) {
+        [self showServerLine:@"Enter the server's host to connect." kind:@"none" symbol:nil color:nil activity:NO];
+    } else {
+        [self showServerLine:@"Checking the server…" kind:@"checking" symbol:nil color:nil activity:NO];
+    }
+
+    // Install on a server without Runberth; update one that has it, which
+    // also fixes a missing sudoers rule or a server too old for the app.
+    BOOL has = [self serverHasRunberth];
+    self.installButton.title = has ? @"Update Server…" : @"Install Runberth…";
+    // Updating has something to do only on a server older than this app, or
+    // one whose status cannot be read, which an update repairs. One already
+    // at this app's version has nothing to gain from reinstalling it.
+    BOOL upToDate = [state isEqualToString:@"installed"] && ![self.serverState[@"outdated"] boolValue];
+    self.installButton.enabled = !self.installRunning && !self.cleanupRunning &&
+                                 ((has && !upToDate) || [state isEqualToString:@"absent"]);
+    self.installButton.toolTip =
+        upToDate ? [NSString stringWithFormat:@"Runberth %@ on the server matches this app; there is nothing to update",
+                                             self.serverState[@"version"] ?: @""]
+                : nil;
+
+    NSString *reason = nil;
+    if (self.cleanupRunning)
+        reason = @"A cleanup is running.";
+    else if (self.installRunning)
+        reason = @"Available once the install or update ends.";
+    else if ([state isEqualToString:@"absent"])
+        reason = @"Runberth is not installed on this server yet.";
+    else if ([state isEqualToString:@"unreachable"])
+        reason = @"Available once the server answers.";
+    else if (![self serverHasRunberth])
+        reason = @"Available once the server's status is known.";
+    self.cleanupButton.enabled = reason == nil;
+    self.cleanupReason.stringValue = reason ?: @"";
+    self.cleanupReason.hidden = reason == nil;
+    self.cleanupWhy.hidden = reason == nil;
+    BOOL busy = running != nil || changeRunning();
+    self.testButton.enabled = !busy && self.host.stringValue.length > 0;
+    self.installButton.enabled = self.installButton.enabled && !busy;
+    self.installButton.hidden = !has && ![state isEqualToString:@"absent"];
+    self.installButton.bezelColor = [state isEqualToString:@"absent"] ? NSColor.controlAccentColor : nil;
+    [self resizeServerPane];
+}
+- (void)openActivity:(id)sender {
+    [activityWindow() showActivity:nil];
+}
+/* The SSH details that do not fit under the field. */
+- (void)showKeyHelp:(NSButton *)sender {
+    NSTextField *text = [NSTextField
+        wrappingLabelWithString:@"Without a key, ssh uses your agent and ~/.ssh/config.\n\n"
+                                @"The server's host key must already be known: connect once with ssh first, "
+                                @"and check its fingerprint.\n\n"
+                                @"On Linux, localhost on port 22 runs Runberth on this computer, without SSH; "
+                                @"another port, as a virtual machine's, still uses SSH."];
+    text.font = [NSFont systemFontOfSize:NSFont.smallSystemFontSize];
+    text.preferredMaxLayoutWidth = 280;
+    NSViewController *controller = [[NSViewController alloc] init];
+    NSView *view = [[NSView alloc] init];
+    text.translatesAutoresizingMaskIntoConstraints = NO;
+    [view addSubview:text];
+    [NSLayoutConstraint activateConstraints:@[
+        [text.topAnchor constraintEqualToAnchor:view.topAnchor constant:12],
+        [text.bottomAnchor constraintEqualToAnchor:view.bottomAnchor constant:-12],
+        [text.leadingAnchor constraintEqualToAnchor:view.leadingAnchor constant:12],
+        [text.trailingAnchor constraintEqualToAnchor:view.trailingAnchor constant:-12],
+        [text.widthAnchor constraintEqualToConstant:280],
+    ]];
+    controller.view = view;
+    NSPopover *popover = [[NSPopover alloc] init];
+    popover.behavior = NSPopoverBehaviorTransient;
+    popover.contentViewController = controller;
+    [popover showRelativeToRect:sender.bounds ofView:sender preferredEdge:NSRectEdgeMaxY];
 }
 /* What the command line button did, for the menu and the Activity window, as
  * every other activity. */
@@ -1558,8 +2032,11 @@ static NSString *shellQuoted(NSString *path) {
     [tabs addTabViewItem:pane(@"Support", symbol(@"heart", @"Support"), [self support])];
     self.window = [NSWindow windowWithContentViewController:tabs];
     self.window.styleMask = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable;
+    [self resizeServerPane];
     self.window.releasedWhenClosed = NO;
     self.window.delegate = self;
+    // Tab follows the reading order, as controls appear and hide.
+    self.window.autorecalculatesKeyViewLoop = YES;
     [self.window center];
 }
 - (void)show:(NSDictionary *)state {
@@ -1582,6 +2059,7 @@ static NSString *shellQuoted(NSString *path) {
         self.version.stringValue = [NSString stringWithFormat:@"%@", state[@"version"]];
         // With the home folder as ~, as people write it.
         self.settingsPath.stringValue = [state[@"path"] ?: @"" stringByAbbreviatingWithTildeInPath];
+        self.settingsPath.toolTip = state[@"path"];
     }
     [self refreshNotificationPermission];
     [self refreshCommandLineTool];
@@ -1592,8 +2070,31 @@ static NSString *shellQuoted(NSString *path) {
     [self.window makeKeyAndOrderFront:nil];
     // Since macOS 14 an app cannot always activate itself; show the window anyway.
     [self.window orderFrontRegardless];
+    // Text lays out to its final height only once the window shows: measure
+    // again then, so the shared size does not move by a point later.
+    dispatch_async(dispatch_get_main_queue(), ^{
+      [self resizeServerPane];
+    });
+    // No field is selected on opening, so a glance cannot overwrite the
+    // host; Tab moves to it.
+    [self.window makeFirstResponder:nil];
 }
 /* Updates the status lines that the dictionary names. */
+/* Why Clean Up… could not show a plan, as a sheet on the window where it
+ * was clicked, rather than only in the menu. */
+- (void)explainCleanupError:(NSString *)error {
+    if (!self.window.visible || self.window.attachedSheet)
+        return;
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.messageText = @"Couldn't read the cleanup plan";
+    alert.informativeText = error;
+    [alert addButtonWithTitle:@"OK"];
+    [alert beginSheetModalForWindow:self.window
+                  completionHandler:^(NSModalResponse response) {
+                    (void)response;
+                    [self refreshServer];
+                  }];
+}
 - (void)cleanup:(id)sender {
     // Clean up the server the window shows, not an edit still being typed.
     [self save];
@@ -1602,82 +2103,142 @@ static NSString *shellQuoted(NSString *path) {
 }
 /* Shows the server's dry-run plan and removes everything only on a second,
  * explicit choice: cleanup cannot be undone. */
-- (void)confirmCleanup:(NSString *)plan {
-    // A sheet of its own rather than an alert: an alert centres its icon
-    // above the text and stacks its buttons when narrow.
-    // The same red mark as the cleanup panel on the Server tab.
+/* Asks to confirm the server's cleanup plan: which server, what it removes
+ * grouped, and the server's exact text on request. `changed` when the plan
+ * differs from one confirmed before, which then removed nothing. */
+- (void)confirmCleanup:(NSDictionary *)state {
     NSImageView *icon = [NSImageView
         imageViewWithImage:[NSImage imageWithSystemSymbolName:@"exclamationmark.circle.fill"
                                      accessibilityDescription:@"Warning"]];
     icon.symbolConfiguration = [NSImageSymbolConfiguration configurationWithPointSize:28
                                                                                weight:NSFontWeightSemibold];
-    icon.contentTintColor = appRed();
+    icon.contentTintColor = errorColor();
     NSTextField *title = [NSTextField labelWithString:@"Remove Runberth from the server?"];
-    title.font = [NSFont systemFontOfSize:17 weight:NSFontWeightBold];
-    NSStackView *heading = row(@[ icon, title ]);
-    heading.spacing = 10;
+    title.font = [NSFont systemFontOfSize:17 weight:NSFontWeightSemibold];
+    NSTextField *target = [NSTextField labelWithString:state[@"cleanup_target"] ?: @""];
+    target.font = [NSFont systemFontOfSize:13];
+    target.textColor = NSColor.secondaryLabelColor;
+    NSStackView *titles = column(@[ title, target ]);
+    titles.spacing = 2;
+    NSStackView *heading = row(@[ icon, titles ]);
+    heading.spacing = 12;
     heading.alignment = NSLayoutAttributeCenterY;
 
     NSTextField *message = [NSTextField
-        wrappingLabelWithString:@"Cleanup removes everything in this plan, including each runner's GitHub "
-                                @"registration. It cannot be undone. Change the repositories' runs-on first."];
-    message.font = [NSFont systemFontOfSize:NSFont.systemFontSize];
+        wrappingLabelWithString:@"This removes the Runberth-managed resources listed below, including GitHub runner "
+                                @"registrations. This can't be undone. Update affected workflows' runs-on before "
+                                @"removing their runners."];
+    message.font = [NSFont systemFontOfSize:13];
     message.preferredMaxLayoutWidth = 460;
+    NSMutableArray<NSView *> *parts = [NSMutableArray arrayWithObjects:heading, message, nil];
+    if ([state[@"cleanup_changed"] boolValue]) {
+        NSTextField *changed = [NSTextField
+            wrappingLabelWithString:@"The plan changed since you reviewed it, so nothing was removed. Review it again."];
+        changed.font = [NSFont systemFontOfSize:13 weight:NSFontWeightMedium];
+        changed.textColor = warningColor();
+        changed.preferredMaxLayoutWidth = 460;
+        [parts addObject:changed];
+    }
 
-    // The server's own plan, as `runberth cleanup` prints it.
-    NSScrollView *scroll = [NSTextView scrollableTextView];
-    scroll.borderType = NSBezelBorder;
-    NSTextView *text = scroll.documentView;
-    text.editable = NO;
-    text.font = [NSFont monospacedSystemFontOfSize:NSFont.smallSystemFontSize weight:NSFontWeightRegular];
-    text.string = plan;
-    text.textContainerInset = NSMakeSize(4, 6);
+    NSScrollView *summary = readingView(170);
+    NSTextView *summaryText = summary.documentView;
+    NSArray *groups = [state[@"cleanup_groups"] isKindOfClass:NSArray.class] ? state[@"cleanup_groups"] : @[];
+    [summaryText.textStorage setAttributedString:planSummary(groups)];
+    [parts addObject:summary];
 
-    // Side by side at the right: Cancel, which Escape chooses, and Remove
-    // Everything in red, which Return never chooses.
+    // The server's own words, as `runberth cleanup` prints them.
+    NSScrollView *raw = readingView(120);
+    NSTextView *rawText = raw.documentView;
+    rawText.font = [NSFont monospacedSystemFontOfSize:11 weight:NSFontWeightRegular];
+    rawText.string = state[@"cleanup_plan"] ?: @"";
+    raw.hidden = YES;
+    NSButton *disclosure = [[NSButton alloc] init];
+    disclosure.bezelStyle = NSBezelStyleDisclosure;
+    [disclosure setButtonType:NSButtonTypePushOnPushOff];
+    disclosure.title = @"";
+    disclosure.accessibilityLabel = @"Show raw plan";
+    NSButton *rawTitle = [NSButton buttonWithTitle:@"Show Raw Plan" target:nil action:nil];
+    rawTitle.bordered = NO;
+    rawTitle.font = [NSFont systemFontOfSize:12];
+    NSStackView *rawRow = row(@[ disclosure, rawTitle ]);
+    rawRow.spacing = 4;
+    [parts addObjectsFromArray:@[ rawRow, raw ]];
+
+    // Side by side at the right: Cancel, which Return and Escape choose,
+    // and Remove Runberth, a destructive button only a click chooses.
     NSButton *cancel = pushButton(@"Cancel", self, @selector(endCleanupSheet:));
     cancel.tag = NSModalResponseCancel;
-    cancel.keyEquivalent = @"\033";
-    NSButton *remove = pushButton(@"Remove Everything", self, @selector(endCleanupSheet:));
+    cancel.keyEquivalent = @"\r";
+    // Red, as the panel's button that opened it.
+    CleanupButton *remove = [CleanupButton buttonWithTitle:@"Remove Runberth"
+                                                    target:self
+                                                    action:@selector(endCleanupSheet:)];
+    remove.bezelStyle = NSBezelStyleRounded;
+    remove.label = @"Remove Runberth";
     remove.tag = NSModalResponseOK;
-    remove.hasDestructiveAction = YES;
-    remove.bezelColor = appRed();
-    remove.attributedTitle = [[NSAttributedString alloc]
-        initWithString:remove.title
-            attributes:@{NSForegroundColorAttributeName : NSColor.whiteColor, NSFontAttributeName : remove.font}];
+    remove.enabled = YES;
     NSView *gap = [[NSView alloc] init];
     [gap setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
-    NSStackView *buttons = row(@[ gap, cancel, remove ]);
+    NSStackView *buttons = row(@[ gap, remove, cancel ]);
     buttons.spacing = 10;
+    [buttons.widthAnchor constraintEqualToConstant:460].active = YES;
+    [parts addObject:buttons];
 
-    NSStackView *content = column(@[ heading, message, scroll, buttons ]);
+    NSStackView *content = column(parts);
     content.spacing = 12;
-    [content setCustomSpacing:20 afterView:scroll];
+    [content setCustomSpacing:4 afterView:rawRow];
+    [content setCustomSpacing:20 afterView:raw];
+    [content setCustomSpacing:20 afterView:summary];
     content.edgeInsets = NSEdgeInsetsMake(20, 20, 20, 20);
-    [NSLayoutConstraint activateConstraints:@[
-        [message.widthAnchor constraintEqualToConstant:460],
-        [scroll.widthAnchor constraintEqualToConstant:460],
-        [scroll.heightAnchor constraintEqualToConstant:150],
-        [buttons.widthAnchor constraintEqualToConstant:460],
-    ]];
+    [message.widthAnchor constraintEqualToConstant:460].active = YES;
 
-    NSWindow *sheet = [[NSWindow alloc] initWithContentRect:NSZeroRect
-                                                  styleMask:NSWindowStyleMaskTitled
-                                                    backing:NSBackingStoreBuffered
-                                                      defer:NO];
+    CleanupSheet *sheet = [[CleanupSheet alloc] initWithContentRect:NSZeroRect
+                                                          styleMask:NSWindowStyleMaskTitled
+                                                            backing:NSBackingStoreBuffered
+                                                              defer:NO];
     sheet.contentView = content;
+    sheet.autorecalculatesKeyViewLoop = YES;
     [sheet setContentSize:content.fittingSize];
+    // The disclosure and its words show the raw plan; the sheet grows.
+    __weak NSWindow *weakSheet = sheet;
+    void (^toggle)(BOOL) = ^(BOOL open) {
+      disclosure.state = open ? NSControlStateValueOn : NSControlStateValueOff;
+      raw.hidden = !open;
+      [content setCustomSpacing:open ? 4 : 20 afterView:rawRow];
+      [content layoutSubtreeIfNeeded];
+      [weakSheet setContentSize:content.fittingSize];
+    };
+    self.rawPlanToggle = toggle;
+    disclosure.target = self;
+    disclosure.action = @selector(toggleRawPlan:);
+    rawTitle.target = self;
+    rawTitle.action = @selector(toggleRawPlan:);
+    self.rawPlanDisclosure = disclosure;
+    [content setCustomSpacing:20 afterView:rawRow];
+
     [self.window beginSheet:sheet
           completionHandler:^(NSModalResponse response) {
+            self.rawPlanToggle = nil;
+            self.rawPlanDisclosure = nil;
             if (response == NSModalResponseOK) {
                 self.cleanupButton.enabled = NO;
-                activityWindow().awaited = @"cleanup";
                 emit(@"cleanup-execute", @"");
+                // Confirmed: the work shows at once, not after its first line.
+                [activityWindow() showActivity:nil];
             } else {
-                self.cleanupButton.enabled = YES;
+                [self refreshServer];
             }
           }];
-    [sheet makeFirstResponder:cancel];
+    // Cancel is the default button, drawn in the accent colour as macOS
+    // draws one: Return chooses it. Not focused as well, which would draw a
+    // focus ring in place of the colour.
+    sheet.defaultButtonCell = cancel.cell;
+}
+- (void)toggleRawPlan:(NSButton *)sender {
+    BOOL open = sender == self.rawPlanDisclosure ? sender.state == NSControlStateValueOn
+                                                  : self.rawPlanDisclosure.state != NSControlStateValueOn;
+    if (self.rawPlanToggle)
+        self.rawPlanToggle(open);
 }
 - (void)endCleanupSheet:(NSButton *)sender {
     [self.window endSheet:sender.window returnCode:sender.tag];
@@ -1690,6 +2251,14 @@ static NSString *shellQuoted(NSString *path) {
         return;
     // Install the server the window shows, not an edit still being typed.
     [self save];
+    // Installed, or unreadable because too old or without its sudoers rule:
+    // Update Server… reinstalls this version, with no options to ask.
+    if ([self serverHasRunberth]) {
+        self.installButton.enabled = NO;
+        emit(@"update-server", [self formJSON]);
+        [activityWindow() showActivity:nil];
+        return;
+    }
     NSAlert *alert = [[NSAlert alloc] init];
     alert.messageText = @"Install Runberth on the server";
     alert.informativeText =
@@ -1732,32 +2301,27 @@ static NSString *shellQuoted(NSString *path) {
                     NSDictionary *choice = @{
                         @"swap" : @(self.installSwap.selectedTag),
                         @"on_demand" : @(self.installOnDemand.state == NSControlStateValueOn),
+                        @"connection" : [self formJSON],
                     };
                     NSData *json = [NSJSONSerialization dataWithJSONObject:choice options:0 error:NULL];
                     self.installButton.enabled = NO;
-                    activityWindow().awaited = @"install";
                     emit(@"install-server", [[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding]);
+                    [activityWindow() showActivity:nil];
                   }];
 }
 - (void)status:(NSDictionary *)state {
     if (state[@"error"]) {
-        setStatus(self.errorLine, state[@"error"], NO);
+        self.settingsError = state[@"error"];
+        [self refreshServer];
+    }
+    if ([state[@"server_state"] isKindOfClass:NSDictionary.class]) {
+        self.serverState = state[@"server_state"];
+        [self refreshServer];
     }
     if (state[@"cleanup_plan"])
-        [self confirmCleanup:state[@"cleanup_plan"]];
-    if (state[@"installed"]) {
-        // 1 installed, 0 not, -1 not known: each button stays available
-        // unless the server is known not to need it.
-        int installed = [state[@"installed"] intValue];
-        self.serverInstalled = installed;
-        self.installButton.enabled = installed != 1;
-        self.installButton.toolTip =
-            installed == 1 ? @"Runberth is installed: Update Server… in the menu updates it" : nil;
-        if (self.installRunning)
-            self.installButton.enabled = NO;
-        self.cleanupButton.enabled = installed != 0 && !self.cleanupRunning;
-        self.cleanupButton.toolTip = installed == 0 ? @"Runberth is not installed on this server" : nil;
-    }
+        [self confirmCleanup:state];
+    if (state[@"cleanup_error"])
+        [self explainCleanupError:state[@"cleanup_error"]];
     if (state[@"activities"])
         [self showActivities:state[@"activities"]];
     if (state[@"token_stored"]) {
@@ -1777,6 +2341,8 @@ static NSString *shellQuoted(NSString *path) {
                   : login == 2 ? @"Approve Runberth in System Settings > General > Login Items."
                                : @"",
                   YES);
+        // Nothing to say takes no room.
+        self.loginNote.hidden = login == 0 || login == 1;
     }
 }
 - (NSString *)formJSON {
@@ -1812,6 +2378,13 @@ static NSString *shellQuoted(NSString *path) {
         self.saveTokenButton.enabled = typed.length > 0;
         return;
     }
+    if (notification.object == self.host || notification.object == self.user ||
+        notification.object == self.port || notification.object == self.key) {
+        self.serverState = nil;
+        [self refreshServer];
+    }
+    if (notification.object == self.tokenCommand)
+        [self showTokenSource];
     [self.saveTimer invalidate];
     self.saveTimer = [NSTimer scheduledTimerWithTimeInterval:0.6
                                                      repeats:NO
@@ -1827,6 +2400,7 @@ static NSString *shellQuoted(NSString *path) {
 - (void)windowWillClose:(NSNotification *)notification {
     if (self.saveTimer)
         [self save];
+    emit(@"settings-closed", @"");
 }
 - (void)chooseKey:(id)sender {
     NSOpenPanel *panel = [NSOpenPanel openPanel];
@@ -1838,6 +2412,8 @@ static NSString *shellQuoted(NSString *path) {
                     if (response != NSModalResponseOK)
                         return;
                     self.key.stringValue = [panel.URL.path stringByAbbreviatingWithTildeInPath];
+                    self.serverState = nil;
+                    [self refreshServer];
                     [self save];
                   }];
 }
@@ -1851,7 +2427,8 @@ static NSString *shellQuoted(NSString *path) {
     emit(@"token-save", token);
 }
 /* Dots in the token field while a token is stored, unless a new one is
- * being typed, and Remove only when there is something to remove. */
+ * being typed, and Remove only when there is something to remove. The dots
+ * are a fixed mask, never the token, which is not read back to show. */
 - (void)showStoredToken:(BOOL)stored {
     NSString *value = self.token.stringValue;
     BOOL typing = value.length && ![value isEqualToString:StoredTokenMask];
@@ -1860,17 +2437,50 @@ static NSString *shellQuoted(NSString *path) {
             [self.window makeFirstResponder:nil];
         self.token.stringValue = stored ? StoredTokenMask : @"";
     }
+    self.token.placeholderString = @"github_pat_… or ghp_…";
+    self.token.toolTip = stored ? @"Paste a new token and choose Save to replace the stored one" : nil;
     self.saveTokenButton.enabled = typing;
     self.removeTokenButton.enabled = stored;
+    self.tokenStored = stored;
+    [self showTokenSource];
 }
 /* Leaving the field empty keeps the stored token, so its dots come back. */
 - (void)controlTextDidEndEditing:(NSNotification *)notification {
     if (notification.object == self.token && !self.token.stringValue.length && self.removeTokenButton.enabled)
         self.token.stringValue = StoredTokenMask;
 }
+/* A token command overrides the stored token: say so, so removing or
+ * replacing the stored one is not mistaken for changing the one in use. */
+- (void)showTokenSource {
+    BOOL command = [self.tokenCommand.stringValue
+                       stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet]
+                       .length > 0;
+    self.tokenSource.stringValue = @"The token command below is in use; the stored token is not.";
+    self.tokenSource.hidden = !(command && self.tokenStored);
+}
+- (void)openTokenHelp:(id)sender {
+    [NSWorkspace.sharedWorkspace
+        openURL:[NSURL URLWithString:@"https://github.com/vantalter/runberth/blob/main/docs/desktop-app.md#requirements"]];
+}
+/* Asks first: monitoring and repository actions stop without a token. */
 - (void)removeToken:(id)sender {
-    self.removeTokenButton.enabled = NO;
-    emit(@"token-remove", @"");
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.messageText = @"Remove the stored GitHub token?";
+    alert.informativeText = @"Runberth stops showing runs and can't connect or disconnect repositories until "
+                            @"you store a token again. This doesn't revoke the token on GitHub or remove any "
+                            @"runner.";
+    NSButton *remove = [alert addButtonWithTitle:@"Remove Token"];
+    remove.hasDestructiveAction = YES;
+    remove.keyEquivalent = @"";
+    NSButton *cancel = [alert addButtonWithTitle:@"Cancel"];
+    cancel.keyEquivalent = @"\r";
+    [alert beginSheetModalForWindow:self.window
+                  completionHandler:^(NSModalResponse response) {
+                    if (response != NSAlertFirstButtonReturn)
+                        return;
+                    self.removeTokenButton.enabled = NO;
+                    emit(@"token-remove", @"");
+                  }];
 }
 - (void)createToken:(id)sender {
     [NSWorkspace.sharedWorkspace
@@ -1886,14 +2496,18 @@ static NSString *shellQuoted(NSString *path) {
     [self save];
     emit(@"settings-file", @"");
 }
+- (void)revealFile:(id)sender {
+    NSString *path = self.settingsPath.toolTip;
+    if (path.length)
+        [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[ [NSURL fileURLWithPath:path] ]];
+}
 @end
 
 @implementation Tray
 - (void)testConnection:(id)sender {
     // Test what the window shows, not an edit still waiting to be saved.
     [settings save];
-    // Its card shows the steps and the result.
-    activityWindow().awaited = @"test";
+    // A short read: its result shows under the button, not in a window.
     emit(@"settings-test", @"");
 }
 - (void)installSignalHandlers {
@@ -1917,7 +2531,7 @@ static NSString *shellQuoted(NSString *path) {
     Class sparkle = NSClassFromString(@"SPUStandardUpdaterController");
     if (sparkle)
         self.updaterController = [[sparkle alloc] initWithStartingUpdater:YES
-                                                          updaterDelegate:nil
+                                                          updaterDelegate:self
                                                        userDriverDelegate:self];
     if (NSBundle.mainBundle.bundleIdentifier) {
         self.canNotify = YES;
@@ -1988,6 +2602,15 @@ static NSString *shellQuoted(NSString *path) {
         item.target = self;
         item.tag = [spec[@"id"] integerValue];
         item.enabled = [spec[@"enabled"] boolValue];
+        // Information, as the server and its memory, is not a command turned
+        // off: macOS would grey it out like one, so it keeps readable text.
+        if ([spec[@"info"] boolValue])
+            item.attributedTitle = [[NSAttributedString alloc]
+                initWithString:item.title
+                    attributes:@{
+                        NSFontAttributeName : [NSFont menuFontOfSize:0],
+                        NSForegroundColorAttributeName : NSColor.secondaryLabelColor,
+                    }];
         if (spec[@"checked"])
             item.state = [spec[@"checked"] boolValue] ? NSControlStateValueOn : NSControlStateValueOff;
         NSArray *children = spec[@"children"];
@@ -2005,7 +2628,9 @@ static NSString *shellQuoted(NSString *path) {
     [self.spinTimer invalidate];
     self.spinTimer = nil;
     self.status.button.image = trayIcon(state, 0);
-    if (![state isEqualToString:@"running"])
+    // With Reduce Motion on, the spinner badge holds still: the tooltip and
+    // menu still say what runs.
+    if (![state isEqualToString:@"running"] || NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion)
         return;
     // About 1.2 seconds a turn; the timer stops when the jobs do.
     self.spin = 0;
@@ -2033,6 +2658,8 @@ static NSString *shellQuoted(NSString *path) {
     self.status.button.title = badge.length ? badge : @"";
     self.status.button.imagePosition = badge.length ? NSImageLeft : NSImageOnly;
     self.status.button.toolTip = spec[@"tooltip"];
+    // VoiceOver says the same: the server's state and the work under way.
+    self.status.button.accessibilityLabel = spec[@"tooltip"];
     [self fill:self.status.menu items:spec[@"items"]];
 }
 // Show banners even though the app counts as active while its menu is open.
@@ -2052,6 +2679,26 @@ static NSString *shellQuoted(NSString *path) {
 }
 // Sparkle's user driver: a menu bar app has no Dock icon to badge, so a
 // scheduled update is shown in its own window right away.
+/* Sparkle's SPUUpdaterDelegate: an update relaunches the app, which would
+ * cut an install, cleanup, or connect short and could leave the server half
+ * changed, so it waits until that work ends. */
+- (BOOL)updater:(id)updater
+    shouldPostponeRelaunchForUpdate:(id)item
+                 untilInvokingBlock:(void (^)(void))installHandler {
+    if (!changeRunning())
+        return NO;
+    self.postponedUpdate = installHandler;
+    return YES;
+}
+/* After each change of the work under way: a postponed update goes ahead
+ * once nothing changes the server. */
+- (void)resumePostponedUpdate {
+    if (!self.postponedUpdate || changeRunning())
+        return;
+    void (^install)(void) = self.postponedUpdate;
+    self.postponedUpdate = nil;
+    install();
+}
 - (BOOL)supportsGentleScheduledUpdateReminders {
     return YES;
 }
@@ -2170,8 +2817,10 @@ void native_settings_status(const char *status_json) {
       NSDictionary *state = parse(json);
       [settings status:state];
       // The Activity window follows the work with or without Settings.
-      if (state[@"activities"])
+      if (state[@"activities"]) {
           [activityWindow() update:state[@"activities"]];
+          [tray resumePostponedUpdate];
+      }
     });
 }
 

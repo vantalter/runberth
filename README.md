@@ -110,11 +110,11 @@ scripts/vps.sh on-demand off                # back to always-running runners
 
 `runberth update` keeps the mode and restarts the dock. `install-vps.sh --on-demand` turns it on from a checkout.
 
-The dock waits on each runner's behalf with that runner's own credentials. When a job arrives it closes its connection without taking the job, and the runner it starts receives the job from GitHub. After 10 idle minutes (`on-demand on --idle-minutes N`) the dock stops the runner again. A job therefore waits for the runner to start, typically 5 to 15 seconds. This relies on the part of GitHub's runner protocol that waits for work, which GitHub does not document; a GitHub change could break it, and `on-demand off` returns to the standard setup.
+The dock waits on each runner's behalf with that runner's own credentials. When a job arrives it closes its connection without taking the job, and the runner it starts receives the job from GitHub. After 10 idle minutes (`on-demand on --idle-minutes N`) the dock stops the runner again. A job therefore waits for the runner to start, typically 5 to 15 seconds. Switching on-demand mode leaves active runners running until they become idle. Before an idle stop, the dock takes the host job lock and checks twice for a worker. GitHub could still assign a job between that final check and shutdown; use always-on mode if an interrupted job is unacceptable. This mode relies on the part of GitHub's runner protocol that waits for work, which GitHub does not document; a GitHub change could break it, and `on-demand off` returns to the standard setup.
 
 ### 6. Desktop app
 
-The Runberth app for macOS and Linux shows the server in the menu bar or tray: memory and the lock holder, each connected repository's runs and the jobs in progress, and a notification when a run finishes. From the menu you can also connect and disconnect repositories, open a runner's logs, and update the server; on macOS, Settings can clean the server up. It reads the server with `status --json` over SSH and the runs from GitHub. See the [desktop app guide](docs/desktop-app.md) to install and set it up.
+The Runberth app for macOS and Linux shows the server in the menu bar or tray: memory and the lock holder, each connected repository's runs and the jobs in progress, and a notification when a run finishes. From the menu you can also connect and disconnect repositories, open a runner's logs, and update the server; on macOS, Settings can install, update, and clean the server up, and the Activity window shows each change's steps and output. It reads the server with `status --json` over SSH and the runs from GitHub. See the [desktop app guide](docs/desktop-app.md) to install and set it up.
 
 ## Small footprint, realistic limits
 
@@ -134,7 +134,7 @@ Preview the recorded resources from your computer, or on the VPS with `sudo /opt
 runberth cleanup
 ```
 
-`runberth cleanup --execute` removes them, and in the macOS app **Clean Up Server…** in Settings > Server does the same after you confirm. Follow the [cleanup guide](docs/cleanup.md) to unregister runners and remove tracked server resources. Workflow files and repository manifests remain in their repositories. Cleanup covers recorded installation resources; it cannot guarantee removal of arbitrary changes made by workflow code.
+`runberth cleanup --execute` removes them, and in the macOS app **Remove Runberth…** in Settings > Server does the same after you review the plan and confirm. Follow the [cleanup guide](docs/cleanup.md) to unregister runners and remove tracked server resources. Workflow files and repository manifests remain in their repositories. Cleanup covers recorded installation resources; it cannot guarantee removal of arbitrary changes made by workflow code.
 
 ## Development
 
@@ -172,6 +172,8 @@ release-please makes no pre-releases. To test a build first, tag the release pul
 git fetch origin
 git tag v0.3.0-rc.1 origin/release-please--branches--main && git push origin v0.3.0-rc.1
 ```
+
+Release builds stamp the exact tag version (including `-rc.N`) into the binaries, macOS app, and Linux packages without changing the source branch. An RC app installs its matching RC server by default, and the final release is recognized as newer.
 
 It is published as a pre-release, which the `latest` downloads, `install.sh`, and the app's updates all skip, and `runberth update --version v0.3.0-rc.1` installs it on a server. Any tag pushed by hand runs the release workflow, if it matches the version in `Cargo.toml`. See [Releasing the macOS app](docs/desktop-app.md#releasing-the-macos-app) for its signing secrets.
 

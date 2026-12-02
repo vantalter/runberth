@@ -10,6 +10,9 @@ pub const HOOK_COMPLETED: &str = "/opt/runberth/hooks/job-completed.sh";
 pub const STATE_ROOT: &str = "/var/lib/runberth";
 pub const LOCK_DIR: &str = "/var/lock/runberth";
 pub const LOCK_FILE: &str = "/var/lock/runberth/host.lock";
+/// /var/lock is cleared at every boot on Ubuntu, where it is /run/lock:
+/// this has systemd recreate the lock folder and file on each boot.
+pub const LOCK_TMPFILES: &str = "/etc/tmpfiles.d/runberth.conf";
 pub const UNIT_DIR: &str = "/etc/systemd/system";
 pub const SWAP_FILE: &str = "/swapfile.runberth";
 pub const FSTAB_LINE: &str = "/swapfile.runberth none swap sw 0 0";

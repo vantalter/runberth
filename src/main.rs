@@ -34,6 +34,7 @@ Host commands (on the VPS):
                                 kept until cleanup
   track-packages COMMAND...     (root) run a package install and record what it added
   cleanup [--execute] [--github-token-stdin | --github-removed]
+          [--expected-plan SHA256]
                                 show, then (root) remove, everything Runberth recorded
 
 Monitoring commands (on the VPS; sudo shows the lock and runners):
@@ -89,6 +90,7 @@ fn run_logs(repo: &str, flags: &[&str]) -> Result<()> {
 
 fn run_cleanup(flags: &[&str]) -> Result<()> {
     let (mut execute, mut token_stdin, mut github_removed) = (false, false, false);
+    let mut expected_plan: Option<&str> = None;
     let mut registry = paths::REGISTRY.to_owned();
     let mut flags = flags.iter();
     while let Some(flag) = flags.next() {
@@ -96,6 +98,7 @@ fn run_cleanup(flags: &[&str]) -> Result<()> {
             "--execute" => execute = true,
             "--github-token-stdin" => token_stdin = true,
             "--github-removed" => github_removed = true,
+            "--expected-plan" => expected_plan = Some(flags.next().context("--expected-plan needs a value")?),
             // Alternate registry, for dry-run inspection only.
             "--registry-root" => registry = flags.next().context("--registry-root needs a path")?.to_string(),
             _ => bail!("{USAGE}"),
@@ -105,10 +108,20 @@ fn run_cleanup(flags: &[&str]) -> Result<()> {
         bail!("Choose one GitHub removal mode");
     }
     let inventory = cleanup::inventory(Path::new(&registry))?;
+    let fingerprint = cleanup::plan_fingerprint(&inventory)?;
     cleanup::show_plan(&inventory)?;
+    println!("Plan fingerprint: {fingerprint}");
     if !execute {
+        if expected_plan.is_some() {
+            bail!("--expected-plan requires --execute");
+        }
         println!("Dry run only. Use --execute with a GitHub removal mode after review.");
         return Ok(());
+    }
+    if let Some(expected) = expected_plan {
+        if expected != fingerprint {
+            bail!("The cleanup plan changed; review a fresh plan before executing");
+        }
     }
     let github = if token_stdin {
         Some(GitHub::new(system::read_token()?))
@@ -122,8 +135,71 @@ fn run_cleanup(flags: &[&str]) -> Result<()> {
     )
 }
 
+fn package_job_lock(command: &str, lock: &Path, registry: &Path) -> Result<Option<std::fs::File>> {
+    package_job_lock_within(command, lock, registry, cleanup::LOCK_WAIT)
+}
+
+/// As package_job_lock, waiting up to `wait` for a running build.
+fn package_job_lock_within(
+    command: &str,
+    lock: &Path,
+    registry: &Path,
+    wait: std::time::Duration,
+) -> Result<Option<std::fs::File>> {
+    if !matches!(
+        command,
+        "connect" | "sync" | "add-packages" | "track-packages" | "install-host"
+    ) {
+        return Ok(None);
+    }
+    // install-host makes the lock. With none, nothing can hold one, so it
+    // goes ahead and restores it, as after a reboot cleared /var/lock on a
+    // server installed before the lock was recreated at boot.
+    if command == "install-host" && !system::present(lock) {
+        return Ok(None);
+    }
+    // Configuration is written before the lock during first installation.
+    // Only existing runner services make a missing lock unsafe to recreate.
+    let services_exist = cleanup::inventory(registry)?
+        .runners
+        .iter()
+        .any(|runner| runner.unit.is_some());
+    cleanup::lock_idle_job_within(lock, services_exist, wait)
+}
+
 /// Run a command; `Some(code)` passes a child's exit code through.
 fn dispatch(args: &[&str]) -> Result<Option<i32>> {
+    let management = matches!(
+        args.first().copied(),
+        Some(
+            "install-host"
+                | "add-swap"
+                | "connect"
+                | "sync"
+                | "add-packages"
+                | "track-packages"
+                | "cleanup"
+                | "disconnect"
+                | "on-demand"
+        )
+    );
+    let _management_lock = if management && system::is_root() {
+        Some(system::management_lock()?)
+    } else {
+        None
+    };
+    // Package changes share the build gate so apt cannot compete with a job
+    // or remove tools between its steps. Refuse before emitting sync progress
+    // so the desktop can retry a busy host automatically.
+    let _job_lock = if system::is_root() {
+        package_job_lock(
+            args.first().copied().unwrap_or_default(),
+            Path::new(paths::LOCK_FILE),
+            Path::new(paths::REGISTRY),
+        )?
+    } else {
+        None
+    };
     match args {
         ["preflight"] => preflight::preflight()?,
         ["install-host", rest @ ..] => install_host::install_host(Path::new(&config_arg(rest)?))?,
@@ -214,5 +290,58 @@ fn main() -> ExitCode {
             eprintln!("runberth {command}: {error}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::fd::AsRawFd;
+
+    #[test]
+    fn package_commands_refuse_an_active_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = dir.path().join("host.lock");
+        let held = std::fs::File::create(&lock).unwrap();
+        assert!(runberth::gate::try_lock(held.as_raw_fd()).unwrap());
+        for command in [
+            "connect",
+            "sync",
+            "add-packages",
+            "track-packages",
+            "install-host",
+        ] {
+            assert!(
+                package_job_lock_within(
+                    command,
+                    &lock,
+                    &dir.path().join("registry"),
+                    std::time::Duration::ZERO
+                )
+                .is_err(),
+                "{command}"
+            );
+        }
+        drop(held);
+        assert!(
+            package_job_lock("track-packages", &lock, &dir.path().join("registry"))
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn interrupted_install_without_runner_services_can_recreate_missing_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("host.json"), "{}").unwrap();
+        assert!(
+            package_job_lock(
+                "install-host",
+                &dir.path().join("host.lock"),
+                &dir.path().join("registry")
+            )
+            .unwrap()
+            .is_none()
+        );
     }
 }

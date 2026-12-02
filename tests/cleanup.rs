@@ -93,3 +93,25 @@ fn execution_is_refused_outside_the_host_registry() {
     );
     assert!(text(&both.stderr).contains("Choose one GitHub removal mode"));
 }
+
+#[test]
+fn changed_plan_is_rejected_before_execution() {
+    let temp = tempfile::tempdir().unwrap();
+    let registry = Registry::new(temp.path().join("registry"));
+    registry.register_runner("vantalter/example").unwrap();
+    let dry_run = cleanup(&registry.root, &[]);
+    let fingerprint = text(&dry_run.stdout)
+        .lines()
+        .find_map(|line| line.strip_prefix("Plan fingerprint: "))
+        .unwrap()
+        .to_owned();
+    assert_eq!(fingerprint.len(), 64);
+    registry.add_packages(&["gcc".into()]).unwrap();
+    let result = cleanup(
+        &registry.root,
+        &["--execute", "--github-removed", "--expected-plan", &fingerprint],
+    );
+    assert!(!result.status.success());
+    assert!(text(&result.stderr).contains("cleanup plan changed"));
+    assert!(registry.runners_dir().join("vantalter-example.json").exists());
+}

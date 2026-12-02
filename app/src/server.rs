@@ -34,6 +34,11 @@ pub struct Holder {
 pub struct Runner {
     pub repo: String,
     pub service: String,
+    /// The server found a registered runner, installed unit, and job hooks.
+    /// Servers older than this field never say, and their runners were
+    /// complete when they reported them: ready unless told otherwise.
+    #[serde(default = "ready_unless_told")]
+    pub ready: bool,
     #[serde(default)]
     pub waiting: bool,
     /// GitHub's blob SHA of the repository's .github/runberth.json when it
@@ -147,7 +152,10 @@ pub fn ssh_args(server: &Server, socket_dir: Option<&Path>, remote: &[&str], ter
         args.push("-t".into());
     }
     args.push(format!("{}@{}", server.user, server.host.trim()));
-    args.extend(["sudo", "-n", RUNBERTH].map(str::to_owned));
+    if server.user != "root" {
+        args.extend(["sudo", "-n"].map(str::to_owned));
+    }
+    args.push(RUNBERTH.to_owned());
     args.extend(remote.iter().map(|argument| (*argument).to_owned()));
     args
 }
@@ -186,6 +194,10 @@ pub fn options(server: &Server, socket_dir: Option<&Path>) -> Vec<String> {
     args
 }
 
+fn ready_unless_told() -> bool {
+    true
+}
+
 /// ssh, or the stand-in that tests/tray_linux.py sets in RUNBERTH_APP_SSH.
 pub fn ssh_program() -> std::ffi::OsString {
     std::env::var_os("RUNBERTH_APP_SSH").unwrap_or_else(|| "/usr/bin/ssh".into())
@@ -206,8 +218,14 @@ pub fn command(server: &Server, remote: &[&str], terminal: bool) -> Result<Comma
                 format!("Runberth is not installed on this computer ({RUNBERTH})")
             });
         }
-        let mut command = Command::new("sudo");
-        command.arg("-n").arg(RUNBERTH).args(remote);
+        let mut command = if unsafe { libc::geteuid() } == 0 {
+            Command::new(RUNBERTH)
+        } else {
+            let mut command = Command::new("sudo");
+            command.arg("-n").arg(RUNBERTH);
+            command
+        };
+        command.args(remote);
         return Ok(command);
     }
     let mut command = Command::new(ssh_program());
@@ -215,24 +233,69 @@ pub fn command(server: &Server, remote: &[&str], terminal: bool) -> Result<Comma
     Ok(command)
 }
 
-pub fn fetch(server: &Server) -> Result<Status, String> {
-    let output = command(server, &["status", "--json"], false)?
+/// Why the server's status could not be read: three different situations,
+/// each with its own next step, which a single message would blur.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Fault {
+    /// SSH itself failed: the server did not answer, refused the key, or
+    /// presented an unknown host key.
+    Unreachable(String),
+    /// The server answered and has no Runberth: a new server, or one just
+    /// cleaned up. Runberth can be installed.
+    NotInstalled,
+    /// The server answered and has Runberth, but its status could not be
+    /// read, as without the sudoers rule or from a server too old for this
+    /// app. Absence is not assumed.
+    Unavailable(String),
+}
+
+impl Fault {
+    pub fn message(&self) -> String {
+        match self {
+            Self::Unreachable(reason) | Self::Unavailable(reason) => reason.clone(),
+            Self::NotInstalled => NOT_INSTALLED.into(),
+        }
+    }
+}
+
+/// The server's status, or why it could not be read.
+pub fn check(server: &Server) -> Result<Status, Fault> {
+    // A local server without Runberth's binary: not installed on Linux, and
+    // on macOS no server at all, as Runberth runs on Linux.
+    let output = command(server, &["status", "--json"], false)
+        .map_err(|error| match (server.is_local(), cfg!(target_os = "macos")) {
+            (true, true) => Fault::Unreachable(error),
+            (true, false) => Fault::NotInstalled,
+            (false, _) => Fault::Unavailable(error),
+        })?
         .stdin(Stdio::null())
         .output()
-        .map_err(|error| format!("Cannot run ssh: {error}"))?;
+        .map_err(|error| Fault::Unreachable(format!("Cannot run ssh: {error}")))?;
     if !output.status.success() {
-        // ssh's own failures (255) mean the server did not answer at all.
-        if output.status.code() != Some(255) && installed(server) == Some(false) {
-            return Err(NOT_INSTALLED.into());
-        }
-        return Err(failure(
+        let reason = failure(
             server.host.trim(),
             "status",
             output.status.code(),
             &String::from_utf8_lossy(&output.stderr),
-        ));
+        );
+        // ssh's own failures (255) mean the server did not answer at all.
+        if output.status.code() == Some(255) {
+            return Err(Fault::Unreachable(reason));
+        }
+        // Absent only when the server says so; an unclear answer, as from a
+        // permission or PATH problem, is no proof.
+        return Err(if installed(server) == Some(false) {
+            Fault::NotInstalled
+        } else {
+            Fault::Unavailable(reason)
+        });
     }
-    Status::parse(&String::from_utf8_lossy(&output.stdout))
+    Status::parse(&String::from_utf8_lossy(&output.stdout)).map_err(Fault::Unavailable)
+}
+
+/// The status, or why not as a message, for callers that only report it.
+pub fn fetch(server: &Server) -> Result<Status, String> {
+    check(server).map_err(|fault| fault.message())
 }
 
 /// Whether the server has Runberth's binary, asked without sudo, which a
@@ -287,6 +350,17 @@ mod tests {
     use super::*;
 
     const SAMPLE: &str = r#"{"format":1,"version":"0.2.0","memory":{"total_mib":951,"available_mib":615,"swap_total_mib":3071,"swap_used_mib":100},"load":["0.10","0.20","0.30"],"disk_free_gib":35,"mode":"on-demand","dock":"active","lock":[{"runner_id":"vantalter-portfolio","repo":"vantalter/portfolio","seconds":90}],"runners":[{"repo":"vantalter/portfolio","service":"active","waiting":false},{"repo":"vantalter/site","service":"inactive","waiting":true}]}"#;
+
+    #[test]
+    fn runners_from_servers_that_do_not_say_are_ready() {
+        // SAMPLE is an older server's status, without "ready".
+        assert!(!SAMPLE.contains("ready"));
+        let old = Status::parse(SAMPLE).unwrap();
+        assert!(old.runners.unwrap().iter().all(|runner| runner.ready));
+        let new = Status::parse(&SAMPLE.replace(r#""waiting":false}"#, r#""waiting":false,"ready":false}"#))
+            .unwrap();
+        assert!(!new.runners.unwrap()[0].ready);
+    }
 
     #[test]
     fn status_parses_and_names_the_lock_holder() {
@@ -359,6 +433,24 @@ mod tests {
     }
 
     #[test]
+    fn root_remote_commands_run_without_sudo() {
+        let server = Server {
+            host: "example.com".into(),
+            user: "root".into(),
+            port: 22,
+            key: None,
+        };
+        let args = ssh_args(&server, None, &["status", "--json"], false);
+        assert!(args.ends_with(&[
+            "root@example.com".into(),
+            RUNBERTH.into(),
+            "status".into(),
+            "--json".into()
+        ]));
+        assert!(!args.iter().any(|arg| arg == "sudo"));
+    }
+
+    #[test]
     fn socket_paths_leave_room_for_ssh_s_temporary_suffix() {
         // The cache folder of a 16-character user name, as in a real report.
         assert!(!fits(Path::new(
@@ -415,5 +507,47 @@ mod tests {
             key: None,
         };
         assert!(command(&server, &["logs", "o/r;id"], false).is_err());
+    }
+
+    /// An unreachable server, one without Runberth, and one whose status
+    /// cannot be read are three different answers, from a stand-in ssh.
+    #[test]
+    fn status_failures_are_told_apart() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("runberth-app-check-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // `status` exits with the code in `status`; `test -x` with the code in
+        // `binary`, as ssh passes on the remote command's exit code.
+        let ssh = dir.join("ssh");
+        std::fs::write(
+            &ssh,
+            format!(
+                "#!/bin/sh\ncase \"$*\" in *\"test -x\"*) exit $(cat {0}/binary) ;; esac\n\
+                 echo 'refused or failed' >&2\nexit $(cat {0}/status)\n",
+                dir.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Only this test sets it, and nothing else here starts ssh.
+        unsafe { std::env::set_var("RUNBERTH_APP_SSH", &ssh) };
+        let server = Server {
+            host: "192.0.2.1".into(),
+            user: "u".into(),
+            port: 22,
+            key: None,
+        };
+        let check_with = |status: &str, binary: &str| {
+            std::fs::write(dir.join("status"), status).unwrap();
+            std::fs::write(dir.join("binary"), binary).unwrap();
+            check(&server).unwrap_err()
+        };
+        assert!(matches!(check_with("255", "255"), Fault::Unreachable(_)));
+        assert_eq!(check_with("1", "1"), Fault::NotInstalled);
+        // The binary is there, or the answer is unclear: not absent.
+        assert!(matches!(check_with("1", "0"), Fault::Unavailable(_)));
+        assert!(matches!(check_with("1", "255"), Fault::Unavailable(_)));
+        unsafe { std::env::remove_var("RUNBERTH_APP_SSH") };
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

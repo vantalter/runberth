@@ -1,6 +1,6 @@
 # Remove Runberth from a VPS
 
-Runberth records its runner users and paths in `/etc/runberth`, plus any swap or apt packages installed through its setup helpers. Cleanup removes those recorded resources, runner services, runner homes and caches, systemd drop-ins, shared hooks and lock files, and the registry itself. It does not touch unrelated services, files, or packages. Source repository workflows and `.github/runberth.json` manifests remain in their repositories and must be changed separately if you no longer want them to request the retired runner.
+Runberth records its runner users and paths in `/etc/runberth`, plus any swap or apt packages installed through its setup helpers. Cleanup removes those recorded resources, runner services, runner homes and caches, systemd drop-ins, shared hooks, lock files and the boot entry that recreates them, and the registry itself. It does not touch unrelated services, files, or packages. Source repository workflows and `.github/runberth.json` manifests remain in their repositories and must be changed separately if you no longer want them to request the retired runner.
 
 ## Review first
 

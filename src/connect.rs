@@ -65,6 +65,7 @@ pub fn connect(repo: &str) -> Result<()> {
 
     // Before the runner starts, so its first job finds them.
     progress::step(3, CONNECT, "Installing the repository's packages");
+    runner::install_runtime_dependencies(&registry)?;
     packages::request(&registry, repo, &opt_in.packages)?.print(repo);
     registry.set_manifest(repo, Some(&opt_in.sha))?;
 
@@ -92,6 +93,7 @@ pub fn sync(repo: &str) -> Result<()> {
     progress::step(1, SYNC, "Checking the repository's opt-in");
     let opt_in = verify(repo, &host, &GitHub::new(token))?;
     progress::step(2, SYNC, "Updating the repository's packages");
+    runner::install_runtime_dependencies(&registry)?;
     packages::request(&registry, repo, &opt_in.packages)?.print(repo);
     registry.set_manifest(repo, Some(&opt_in.sha))?;
     Ok(())

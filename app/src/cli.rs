@@ -90,7 +90,9 @@ where they are kept. With options, changes them:
   --token-stdin             store the GitHub token read from stdin, as in
                             `gh auth token | runberth config --token-stdin`,
                             in the macOS Keychain or the Secret Service
-  --remove-token            remove the stored GitHub token";
+  --remove-token            remove the stored GitHub token
+  --acknowledge-interrupted  after inspecting server and GitHub state, clear
+                            an interrupted operation's local retry guard";
 
 /// Shows the settings, or applies the options as the Settings window would.
 fn configure(options: &[&str]) -> Result<(), String> {
@@ -115,8 +117,7 @@ fn configure(options: &[&str]) -> Result<(), String> {
         println!("  {:<14} {stored}", "GitHub token");
         return Ok(());
     }
-    let mut form = settings::fields(&current);
-    let mut changed = false;
+    let mut changes = Vec::new();
     let mut rest = options;
     while let [option, tail @ ..] = rest {
         let field = match *option {
@@ -137,6 +138,12 @@ fn configure(options: &[&str]) -> Result<(), String> {
                 rest = tail;
                 continue;
             }
+            "--acknowledge-interrupted" => {
+                let target = config::acknowledge_interrupted()?;
+                println!("Acknowledged interrupted change on {target}");
+                rest = tail;
+                continue;
+            }
             "--host" => "host",
             "--user" => "user",
             "--port" => "port",
@@ -152,12 +159,11 @@ fn configure(options: &[&str]) -> Result<(), String> {
         if field == "notifications" && !matches!(*value, "all" | "failures" | "off") {
             return Err("--notifications must be all, failures, or off".into());
         }
-        form[field] = serde_json::json!(value);
-        changed = true;
+        changes.push((field, *value));
         rest = tail;
     }
-    if changed {
-        settings::apply(&path, &form)?;
+    if !changes.is_empty() {
+        settings::apply_patch(&path, &changes)?;
         println!("Saved {}", path.display());
     }
     Ok(())
