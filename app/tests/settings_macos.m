@@ -51,8 +51,12 @@ int main(void) {
                     [widths addObject:@(NSWidth(frame))];
                 NSRect content = [subject.window contentRectForFrameRect:frame];
                 NSSize fitting = fittingTab(tabs.tabViewItems[index]);
-                if (fitting.width + 60 > NSWidth(content) + 0.5 || fitting.height + 40 > NSHeight(content) + 0.5)
+                if (fitting.width + 60 > NSWidth(content) + 0.5 || fitting.height + 40 > NSHeight(content) + 0.5) {
+                    fprintf(stderr, "%s: content %.1f×%.1f does not fit the window's %.0f×%.0f\n",
+                            tabs.tabViewItems[index].label.UTF8String, fitting.width, fitting.height,
+                            NSWidth(content), NSHeight(content));
                     return 6;
+                }
                 [heights addObject:@(NSHeight(frame))];
                 [sizes addObject:[NSString stringWithFormat:@"%@ %.0f×%.0f", tabs.tabViewItems[index].label,
                                   NSWidth(frame), NSHeight(frame)]];

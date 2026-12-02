@@ -202,7 +202,6 @@ static NSTabViewItem *pane(NSString *title, NSImage *image, NSView *content) {
     ]];
     controller.view = view;
     NSTabViewItem *item = [NSTabViewItem tabViewItemWithViewController:controller];
-    item.identifier = title;
     item.image = image;
     return item;
 }
@@ -1796,8 +1795,8 @@ static NSString *const CommandLinePath = @"/usr/local/bin/runberth";
     [self fitWindowToTab:YES];
 }
 /* The window fits the chosen tab's height. The Server tab, the widest,
- * has its own width; the others share the General tab's, so moving among
- * them changes only the height. Called again when the Server tab's content
+ * has its own width; the others share the widest of theirs, the General
+ * tab's on current macOS, so moving among them changes only the height. Called again when the Server tab's content
  * changes height, as its error details open or close. Animated, the window
  * grows or shrinks smoothly, keeping its top edge and its centre, so the
  * toolbar's tabs stay where they were. */
@@ -1806,12 +1805,14 @@ static NSString *const CommandLinePath = @"/usr/local/bin/runberth";
     if (![tabs isKindOfClass:NSTabViewController.class] || tabs.tabViewItems.count == 0)
         return;
     NSInteger selected = MAX(tabs.selectedTabViewItemIndex, 0);
-    NSTabViewItem *general = tabs.tabViewItems[[tabs.tabView indexOfTabViewItemWithIdentifier:@"General"]];
     NSSize fitting = fittingTab(tabs.tabViewItems[selected]);
-    NSSize width = selected == 0 ? fitting : fittingTab(general);
+    CGFloat width = fitting.width;
+    if (selected > 0)
+        for (NSTabViewItem *item in [tabs.tabViewItems subarrayWithRange:NSMakeRange(1, tabs.tabViewItems.count - 1)])
+            width = MAX(width, fittingTab(item).width);
     // In steps of 4 points: a tab's text measures a point larger once it
     // has been on screen, which must not move the window.
-    NSSize size = NSMakeSize(ceil(width.width / 4) * 4 + 60, ceil(fitting.height / 4) * 4 + 40);
+    NSSize size = NSMakeSize(ceil(width / 4) * 4 + 60, ceil(fitting.height / 4) * 4 + 40);
     NSRect frame = self.window.frame;
     NSRect content = [self.window contentRectForFrameRect:frame];
     if (fabs(NSWidth(content) - size.width) < 0.5 && fabs(NSHeight(content) - size.height) < 0.5)
