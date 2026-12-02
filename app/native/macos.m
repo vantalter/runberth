@@ -1317,6 +1317,12 @@ static NSScrollView *readingView(CGFloat height) {
     NSView *cleanup = [self cleanupSection];
     NSStackView *stack = column(@[ grid, self.connectionPanel, cleanup ]);
     stack.spacing = 16;
+    // The form centred above the wider panels, as the other tabs centre
+    // theirs.
+    stack.alignment = NSLayoutAttributeCenterX;
+    // A grid has no width of its own and would stretch to the panels', its
+    // label column taking the slack: it takes the width its rows need.
+    [grid.widthAnchor constraintEqualToConstant:ceil(grid.fittingSize.width)].active = YES;
     [NSLayoutConstraint activateConstraints:@[
         [self.connectionPanel.widthAnchor constraintEqualToAnchor:cleanup.widthAnchor],
         [self.connectionPanel.widthAnchor constraintEqualToConstant:720],
