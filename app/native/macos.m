@@ -2064,6 +2064,33 @@ static NSString *shellQuoted(NSString *path) {
     [self.window makeFirstResponder:nil];
 }
 /* Updates the status lines that the dictionary names. */
+/* Why Clean Up… could not show a plan, as a sheet on the window where it
+ * was clicked. A server too old to fingerprint its plan offers Update
+ * Server…, after which cleanup works. */
+- (void)explainCleanupError:(NSString *)error needsUpdate:(BOOL)needsUpdate {
+    if (!self.window.visible || self.window.attachedSheet)
+        return;
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.messageText = @"Couldn't read the cleanup plan";
+    alert.informativeText = needsUpdate
+                                ? @"This server's Runberth is too old to bind cleanup to the plan you review. Update "
+                                  @"the server, then choose Clean Up… again."
+                                : error;
+    if (needsUpdate) {
+        [alert addButtonWithTitle:@"Update Server…"];
+        [alert addButtonWithTitle:@"Cancel"].keyEquivalent = @"\033";
+    } else {
+        [alert addButtonWithTitle:@"OK"];
+    }
+    [alert beginSheetModalForWindow:self.window
+                  completionHandler:^(NSModalResponse response) {
+                    [self refreshServer];
+                    if (needsUpdate && response == NSAlertFirstButtonReturn)
+                        dispatch_async(dispatch_get_main_queue(), ^{
+                          [self installRunberth:nil];
+                        });
+                  }];
+}
 - (void)cleanup:(id)sender {
     // Clean up the server the window shows, not an edit still being typed.
     [self save];
@@ -2289,6 +2316,8 @@ static NSString *shellQuoted(NSString *path) {
     }
     if (state[@"cleanup_plan"])
         [self confirmCleanup:state];
+    if (state[@"cleanup_error"])
+        [self explainCleanupError:state[@"cleanup_error"] needsUpdate:[state[@"cleanup_needs_update"] boolValue]];
     if (state[@"activities"])
         [self showActivities:state[@"activities"]];
     if (state[@"token_stored"]) {

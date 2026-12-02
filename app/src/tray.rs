@@ -339,7 +339,18 @@ pub unsafe extern "C" fn runberth_app_event(kind: *const c_char, value: *const c
                     show_plan(server, &plan, false);
                     activity::clear_uncertain("cleanup", &server.identity());
                 }
-                Err(error) => activity.finish(false, &format!("Couldn't read the cleanup plan: {error}")),
+                Err(error) => {
+                    // Said where the button was clicked, not only in the
+                    // menu: an older server needs updating first.
+                    native::settings_status(
+                        &json!({
+                            "cleanup_error": error,
+                            "cleanup_needs_update": error.contains("update Runberth first"),
+                        })
+                        .to_string(),
+                    );
+                    activity.finish(false, &format!("Couldn't read the cleanup plan: {error}"));
+                }
             });
         }
         "cleanup-execute" => {
