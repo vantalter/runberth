@@ -1418,6 +1418,10 @@ static NSScrollView *readingView(CGFloat height) {
     self.cleanupWhy.hidden = YES;
     return panel;
 }
+/* Stands in for a stored token in the token field, which shows it as dots;
+ * a GitHub token never contains "•", so typing or pasting replaces it. */
+static NSString *const StoredTokenMask = @"••••••••••••••••••••";
+
 - (NSView *)github {
     self.token = [[NSSecureTextField alloc] init];
     self.token.placeholderString = @"github_pat_… or ghp_…";
@@ -2358,7 +2362,16 @@ static NSString *shellQuoted(NSString *path) {
 }
 - (void)controlTextDidChange:(NSNotification *)notification {
     if (notification.object == self.token) {
-        self.saveTokenButton.enabled = self.token.stringValue.length > 0;
+        // Typing over the stored token's dots starts a new token.
+        NSString *typed = [self.token.stringValue stringByReplacingOccurrencesOfString:@"•" withString:@""];
+        if (![typed isEqualToString:self.token.stringValue]) {
+            NSText *editor = self.token.currentEditor;
+            if (editor)
+                editor.string = typed;
+            else
+                self.token.stringValue = typed;
+        }
+        self.saveTokenButton.enabled = typed.length > 0;
         return;
     }
     if (notification.object == self.host || notification.object == self.user ||
@@ -2410,19 +2423,27 @@ static NSString *shellQuoted(NSString *path) {
     emit(@"token-save", token);
 }
 /* Dots in the token field while a token is stored, unless a new one is
- * being typed, and Remove only when there is something to remove. */
-/* The field stays empty: a stored token is never read back to show, only
- * named in the placeholder, and typing or pasting a new one replaces it on
- * Save. An empty field never removes it. */
+ * being typed, and Remove only when there is something to remove. The dots
+ * are a fixed mask, never the token, which is not read back to show. */
 - (void)showStoredToken:(BOOL)stored {
-    if (!self.token.stringValue.length || !self.token.currentEditor)
-        self.token.stringValue = @"";
-    self.token.placeholderString = stored ? @"Stored in your keychain" : @"github_pat_… or ghp_…";
+    NSString *value = self.token.stringValue;
+    BOOL typing = value.length && ![value isEqualToString:StoredTokenMask];
+    if (!typing) {
+        if (self.token.currentEditor)
+            [self.window makeFirstResponder:nil];
+        self.token.stringValue = stored ? StoredTokenMask : @"";
+    }
+    self.token.placeholderString = @"github_pat_… or ghp_…";
     self.token.toolTip = stored ? @"Paste a new token and choose Save to replace the stored one" : nil;
-    self.saveTokenButton.enabled = self.token.stringValue.length > 0;
+    self.saveTokenButton.enabled = typing;
     self.removeTokenButton.enabled = stored;
     self.tokenStored = stored;
     [self showTokenSource];
+}
+/* Leaving the field empty keeps the stored token, so its dots come back. */
+- (void)controlTextDidEndEditing:(NSNotification *)notification {
+    if (notification.object == self.token && !self.token.stringValue.length && self.removeTokenButton.enabled)
+        self.token.stringValue = StoredTokenMask;
 }
 /* A token command overrides the stored token: say so, so removing or
  * replacing the stored one is not mistaken for changing the one in use. */
