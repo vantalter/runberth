@@ -18,7 +18,7 @@
         {
           "type": "toml",
           "path": "Cargo.lock",
-          "jsonpath": "$.package[?(@.name==='runberth' || @.name==='runberth-app')].version"
+          "jsonpath": "$.package[?(@.name.value==='runberth' || @.name.value==='runberth-app')].version"
         }
       ]
     }
