@@ -965,7 +965,13 @@ fn unfinished_kind(unfinished: &activity::Unfinished) -> String {
 fn server_state(result: Option<&Result<server::Status, server::Fault>>) -> serde_json::Value {
     match result {
         None => json!({"state": "none"}),
-        Some(Ok(status)) => json!({"state": "installed", "version": status.version}),
+        // "outdated" when older than this app: only then is there anything
+        // for Update Server… to do.
+        Some(Ok(status)) => json!({
+            "state": "installed",
+            "version": status.version,
+            "outdated": updates::server_is_older(&status.version),
+        }),
         Some(Err(server::Fault::NotInstalled)) => json!({"state": "absent"}),
         Some(Err(server::Fault::Unavailable(detail))) => json!({"state": "unavailable", "detail": detail}),
         Some(Err(server::Fault::Unreachable(detail))) => json!({"state": "unreachable", "detail": detail}),
@@ -2245,13 +2251,18 @@ mod tests {
 
     #[test]
     fn settings_hear_each_server_state_with_its_details() {
-        let status =
-            server::Status::parse(r#"{"format": 1, "version": "0.2.5", "mode": "on-demand"}"#).unwrap();
         assert_eq!(server_state(None), json!({"state": "none"}));
+        let current = server::Status::parse(&format!(
+            r#"{{"format": 1, "version": "{}", "mode": "on-demand"}}"#,
+            env!("CARGO_PKG_VERSION")
+        ))
+        .unwrap();
         assert_eq!(
-            server_state(Some(&Ok(status))),
-            json!({"state": "installed", "version": "0.2.5"})
+            server_state(Some(&Ok(current))),
+            json!({"state": "installed", "version": env!("CARGO_PKG_VERSION"), "outdated": false})
         );
+        let old = server::Status::parse(r#"{"format": 1, "version": "0.0.1", "mode": "on-demand"}"#).unwrap();
+        assert_eq!(server_state(Some(&Ok(old)))["outdated"], true);
         assert_eq!(
             server_state(Some(&Err(server::Fault::NotInstalled))),
             json!({"state": "absent"})

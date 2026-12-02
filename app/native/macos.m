@@ -1847,8 +1847,16 @@ static NSString *const CommandLinePath = @"/usr/local/bin/runberth";
     // also fixes a missing sudoers rule or a server too old for the app.
     BOOL has = [self serverHasRunberth];
     self.installButton.title = has ? @"Update Server…" : @"Install Runberth…";
+    // Updating has something to do only on a server older than this app, or
+    // one whose status cannot be read, which an update repairs. One already
+    // at this app's version has nothing to gain from reinstalling it.
+    BOOL upToDate = [state isEqualToString:@"installed"] && ![self.serverState[@"outdated"] boolValue];
     self.installButton.enabled = !self.installRunning && !self.cleanupRunning &&
-                                 (has || [state isEqualToString:@"absent"]);
+                                 ((has && !upToDate) || [state isEqualToString:@"absent"]);
+    self.installButton.toolTip =
+        upToDate ? [NSString stringWithFormat:@"Runberth %@ on the server matches this app; there is nothing to update",
+                                             self.serverState[@"version"] ?: @""]
+                : nil;
 
     NSString *reason = nil;
     if (self.cleanupRunning)
