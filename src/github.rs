@@ -45,28 +45,67 @@ impl GitHub {
         let agent = ureq::AgentBuilder::new()
             .timeout(Duration::from_secs(30))
             .user_agent(concat!("runberth/", env!("CARGO_PKG_VERSION")))
+            // Redirects are followed in `call`, which keeps the method and
+            // the token; ureq would drop the token, and not resend a POST
+            // or DELETE.
+            .redirects(0)
             .build();
         GitHub { token, agent }
     }
 }
 
+/// Where to repeat a request GitHub redirected: the same host, as for a
+/// renamed or transferred repository, whose old name answers with a
+/// redirect to /repositories/ID. Never another host, which must not see
+/// the token.
+fn redirected(from: &str, status: u16, location: Option<&str>) -> Option<String> {
+    if !matches!(status, 301 | 302 | 307 | 308) {
+        return None;
+    }
+    let location = location?;
+    let origin = |url: &str| {
+        let (scheme, rest) = url.split_once("://")?;
+        Some((scheme.to_owned(), rest.split('/').next()?.to_owned()))
+    };
+    if location.starts_with('/') {
+        let (scheme, host) = origin(from)?;
+        return Some(format!("{scheme}://{host}{location}"));
+    }
+    (origin(location)? == origin(from)?).then(|| location.to_owned())
+}
+
+/// Redirects followed for one request before giving up.
+const REDIRECTS: usize = 3;
+
 impl Api for GitHub {
     fn call(&self, method: &str, url: &str) -> Result<Reply> {
-        let request = self
-            .agent
-            .request(method, url)
-            .set("Accept", "application/vnd.github+json")
-            .set("Authorization", &format!("Bearer {}", self.token))
-            .set("X-GitHub-Api-Version", API_VERSION);
-        let result = if method == "POST" {
-            request.send_string("")
-        } else {
-            request.call()
-        };
-        let response = match result {
-            Ok(response) => response,
-            Err(ureq::Error::Status(_, response)) => response,
-            Err(error) => bail!("{method} {url}: {error}"),
+        let mut target = url.to_owned();
+        let mut hops = 0;
+        let response = loop {
+            let request = self
+                .agent
+                .request(method, &target)
+                .set("Accept", "application/vnd.github+json")
+                .set("Authorization", &format!("Bearer {}", self.token))
+                .set("X-GitHub-Api-Version", API_VERSION);
+            let result = if method == "POST" {
+                request.send_string("")
+            } else {
+                request.call()
+            };
+            let response = match result {
+                Ok(response) => response,
+                Err(ureq::Error::Status(_, response)) => response,
+                Err(error) => bail!("{method} {url}: {error}"),
+            };
+            match redirected(&target, response.status(), response.header("Location")) {
+                Some(next) if hops < REDIRECTS => {
+                    hops += 1;
+                    target = next;
+                }
+                Some(_) => bail!("{method} {url}: too many redirects"),
+                None => break response,
+            }
         };
         let status = response.status();
         let text = response.into_string().context(url)?;
@@ -150,5 +189,107 @@ pub mod testing {
                 None => bail!("unexpected request {key}"),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::thread;
+
+    use super::*;
+
+    /// Serves `replies` in order, one per connection, and returns each
+    /// request's "METHOD PATH" and whether it carried the token.
+    fn serve(replies: Vec<String>) -> (String, thread::JoinHandle<Vec<(String, bool)>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let handle = thread::spawn(move || {
+            let mut seen = Vec::new();
+            for reply in replies {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let request: Vec<&str> = line.split_whitespace().take(2).collect();
+                let mut token = false;
+                loop {
+                    let mut header = String::new();
+                    reader.read_line(&mut header).unwrap();
+                    if header.trim().is_empty() {
+                        break;
+                    }
+                    token |= header.eq_ignore_ascii_case("authorization: bearer secret\r\n");
+                }
+                seen.push((request.join(" "), token));
+                stream.write_all(reply.as_bytes()).unwrap();
+            }
+            seen
+        });
+        (base, handle)
+    }
+
+    fn reply(status: &str, location: Option<&str>) -> String {
+        let location = location.map_or(String::new(), |to| format!("Location: {to}\r\n"));
+        format!("HTTP/1.1 {status}\r\n{location}Content-Length: 0\r\nConnection: close\r\n\r\n")
+    }
+
+    #[test]
+    fn a_renamed_repository_keeps_its_method_and_token_on_redirect() {
+        // GitHub answers a renamed repository's old name with 307 to
+        // /repositories/ID for writes, and 301 for reads.
+        let (base, server) = serve(vec![
+            reply(
+                "307 Temporary Redirect",
+                Some("/repositories/9/actions/runners/5"),
+            ),
+            reply("204 No Content", None),
+        ]);
+        let github = GitHub::new("secret".into());
+        let url = format!("{base}/repos/o/old/actions/runners/5");
+        assert_eq!(github.call("DELETE", &url).unwrap().status, 204);
+        assert_eq!(
+            server.join().unwrap(),
+            [
+                ("DELETE /repos/o/old/actions/runners/5".to_owned(), true),
+                ("DELETE /repositories/9/actions/runners/5".to_owned(), true),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_redirect_to_another_host_is_not_followed() {
+        let (base, server) = serve(vec![reply(
+            "301 Moved Permanently",
+            Some("https://example.com/x"),
+        )]);
+        let github = GitHub::new("secret".into());
+        assert_eq!(
+            github.call("GET", &format!("{base}/repos/o/r")).unwrap().status,
+            301
+        );
+        assert_eq!(server.join().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn redirects_stay_on_the_same_scheme_and_host() {
+        let from = "https://api.github.com/repos/o/old/actions/runners";
+        let same = "https://api.github.com/repositories/9/actions/runners";
+        assert_eq!(redirected(from, 307, Some(same)).as_deref(), Some(same));
+        assert_eq!(
+            redirected(from, 301, Some("/repositories/9")).as_deref(),
+            Some("https://api.github.com/repositories/9")
+        );
+        assert_eq!(
+            redirected(from, 307, Some("http://api.github.com/repositories/9")),
+            None
+        );
+        assert_eq!(
+            redirected(from, 307, Some("https://api.github.com.evil.test/x")),
+            None
+        );
+        assert_eq!(redirected(from, 200, Some(same)), None);
+        assert_eq!(redirected(from, 307, None), None);
     }
 }

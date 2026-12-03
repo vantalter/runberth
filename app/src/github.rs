@@ -96,6 +96,7 @@ struct Repository {
 pub struct GitHub {
     agent: ureq::Agent,
     token: String,
+    api: String,
 }
 
 impl GitHub {
@@ -103,13 +104,21 @@ impl GitHub {
         let agent = ureq::AgentBuilder::new()
             .timeout(Duration::from_secs(20))
             .user_agent(concat!("runberth-app/", env!("CARGO_PKG_VERSION")))
+            // A renamed repository's old name redirects to /repositories/ID
+            // on the same host; without the token there, GitHub answers a
+            // private repository with 404. Another host never sees it.
+            .redirect_auth_headers(ureq::RedirectAuthHeaders::SameHost)
             .build();
-        Self { agent, token }
+        Self {
+            agent,
+            token,
+            api: api(),
+        }
     }
 
     fn request(&self, path: &str) -> ureq::Request {
         self.agent
-            .get(&format!("{}{path}", api()))
+            .get(&format!("{}{path}", self.api))
             .set("Authorization", &format!("Bearer {}", self.token))
             .set("Accept", "application/vnd.github+json")
             .set("X-GitHub-Api-Version", "2022-11-28")
@@ -252,6 +261,50 @@ fn private_repository_pages(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_renamed_repository_is_read_with_the_token_after_its_redirect() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let replies = [
+            "HTTP/1.1 301 Moved Permanently\r\nLocation: /repositories/9/actions/runs?per_page=8\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 20\r\nConnection: close\r\n\r\n{\"workflow_runs\":[]}",
+        ];
+        let server = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            for reply in replies {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let mut token = false;
+                loop {
+                    let mut header = String::new();
+                    reader.read_line(&mut header).unwrap();
+                    if header.trim().is_empty() {
+                        break;
+                    }
+                    token |= header.eq_ignore_ascii_case("authorization: bearer secret\r\n");
+                }
+                seen.push((line.split_whitespace().nth(1).unwrap().to_owned(), token));
+                stream.write_all(reply.as_bytes()).unwrap();
+            }
+            seen
+        });
+        let github = super::GitHub {
+            api: base,
+            ..super::GitHub::new("secret".into())
+        };
+        assert_eq!(github.runs("o/old"), Ok(vec![]));
+        assert_eq!(
+            server.join().unwrap(),
+            [
+                ("/repos/o/old/actions/runs?per_page=8".to_owned(), true),
+                ("/repositories/9/actions/runs?per_page=8".to_owned(), true),
+            ]
+        );
+    }
+
     use super::*;
 
     #[test]
