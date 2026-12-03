@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.1](https://github.com/vantalter/runberth/compare/v0.3.0...v0.3.1) (2026-12-03)
+
+
+### Bug Fixes
+
+* show a failed job in a cancelled run as a failure in the tray ([#22](https://github.com/vantalter/runberth/issues/22)) ([f0e511a](https://github.com/vantalter/runberth/commit/f0e511a0abbfe7746f2e4be55bc373392b14fc9f))
+
 ## [0.3.0](https://github.com/vantalter/runberth/compare/v0.2.5...v0.3.0) (2026-12-02)
 
 
