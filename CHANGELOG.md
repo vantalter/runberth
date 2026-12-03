@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.2](https://github.com/vantalter/runberth/compare/v0.3.1...v0.3.2) (2026-12-03)
+
+
+### Bug Fixes
+
+* keep renamed and transferred repositories working with GitHub ([#24](https://github.com/vantalter/runberth/issues/24)) ([1d81d32](https://github.com/vantalter/runberth/commit/1d81d32f7e829eaf8eabbd3584192777dea082fe))
+
 ## [0.3.1](https://github.com/vantalter/runberth/compare/v0.3.0...v0.3.1) (2026-12-03)
 
 
