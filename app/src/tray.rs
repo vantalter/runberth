@@ -7,7 +7,7 @@ use crate::{
     activity, cli, config, github, install, login, menu, native, plan, report, runs, server, settings, token,
     updates,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, c_char, c_int};
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -1615,6 +1615,9 @@ fn publish(view: &View) {
 /// Everything shown for one refresh.
 struct Poller {
     tracker: runs::Tracker,
+    /// Whether a job failed in each cancelled run looked at, by run ID: a
+    /// finished run's jobs never change, so each is fetched once.
+    cancelled_failures: HashMap<u64, bool>,
     /// The last answer from the server, and the server it came from, so
     /// repositories stay listed while it is unreachable, but never under
     /// another server's name.
@@ -1646,6 +1649,26 @@ fn rejected_line() -> String {
 }
 
 impl Poller {
+    /// Marks each cancelled run in which a job had failed, so the icon, the
+    /// menu, and notifications show it as failed. GitHub reports such a run
+    /// only as cancelled, as when a newer push cancels it while another of
+    /// its jobs still runs. A lookup that fails is tried again next refresh.
+    fn mark_cancelled_failures(&mut self, github: &github::GitHub, repo: &str, runs: &mut [github::Run]) {
+        for run in runs.iter_mut().filter(|run| run.cancelled()) {
+            let failed = match self.cancelled_failures.get(&run.id) {
+                Some(failed) => *failed,
+                None => match github.jobs(repo, run.id) {
+                    Ok(jobs) => {
+                        let failed = jobs.iter().any(github::Job::failed);
+                        self.cancelled_failures.insert(run.id, failed);
+                        failed
+                    }
+                    Err(_) => false,
+                },
+            };
+            run.failed_job = failed;
+        }
+    }
     fn select_sync_server(&mut self, server: Option<&config::Server>) {
         if self.sync_server.as_ref() != server {
             self.sync_server = server.cloned();
@@ -1772,11 +1795,16 @@ impl Poller {
                 .map(|list| (Instant::now(), list));
         }
         let mut repos = Vec::new();
+        let mut listed = HashSet::new();
         for runner in runners {
-            let runs = match &github {
+            let mut runs = match &github {
                 Some(github) => github.runs(&runner.repo),
                 None => Err("Job results need a GitHub token".into()),
             };
+            if let (Some(github), Ok(runs)) = (&github, &mut runs) {
+                self.mark_cancelled_failures(github, &runner.repo, runs);
+                listed.extend(runs.iter().map(|run| run.id));
+            }
             let mut jobs = HashMap::new();
             if let (Some(github), Ok(runs)) = (&github, &runs) {
                 for run in runs.iter().filter(|run| run.active()) {
@@ -1799,6 +1827,7 @@ impl Poller {
         }
         let names: Vec<String> = repos.iter().map(|repo| repo.repo.clone()).collect();
         self.tracker.retain(&names);
+        self.cancelled_failures.retain(|id, _| listed.contains(id));
         if let (Some(github), Some(Ok(status))) = (&github, &result) {
             self.sync_changed_manifests(github, status, &config);
         }
@@ -1854,6 +1883,7 @@ impl Poller {
 fn poll(receiver: Receiver<Wake>) {
     let mut poller = Poller {
         tracker: runs::Tracker::default(),
+        cancelled_failures: HashMap::new(),
         last_status: None,
         update: updates::Status::Idle,
         update_checked: None,
@@ -2065,6 +2095,7 @@ mod tests {
     fn poller() -> Poller {
         Poller {
             tracker: runs::Tracker::default(),
+            cancelled_failures: HashMap::new(),
             last_status: None,
             update: updates::Status::Idle,
             update_checked: None,

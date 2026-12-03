@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use crate::activity::Activity;
 use crate::github::{Job, Run};
-use crate::runs::{epoch, failed, mark, outcome, short, span};
+use crate::runs::{decisive, epoch, failed, mark, outcome, short, span};
 use crate::server::{Fault, Runner, Status};
 use crate::updates;
 
@@ -277,9 +277,10 @@ fn run_label_short(run: &Run, now: i64) -> String {
 }
 
 /// The tray's icon state: offline when the server does not answer, attention
-/// when job results need a working GitHub token, running, failed, success
-/// when every repository's latest run passed, or idle when there is nothing
-/// to report.
+/// when job results need a working GitHub token, running, failed when a
+/// repository's latest run that passed or failed failed, success when every
+/// such run passed, or idle when there is nothing to report. A cancelled or
+/// skipped run says neither, so it never hides the failure before it.
 fn icon(view: &View) -> (&'static str, usize) {
     let active = view
         .repos
@@ -309,7 +310,7 @@ fn icon(view: &View) -> (&'static str, usize) {
     let latest: Vec<&Run> = view
         .repos
         .iter()
-        .filter_map(|repo| repo.runs.as_ref().ok()?.first())
+        .filter_map(|repo| repo.runs.as_ref().ok()?.iter().find(|run| decisive(run)))
         .collect();
     let state = if latest.iter().any(|run| failed(run)) {
         "failed"
@@ -869,6 +870,39 @@ mod tests {
             labels(&menu["items"])[3],
             "GitHub rejected the token — replace it in Settings…"
         );
+    }
+
+    #[test]
+    fn a_cancelled_run_never_hides_a_failure() {
+        let icon = |runs: Vec<Run>| build(&view(Some(Ok(status(vec![]))), runs)).0["icon"].clone();
+        let cancelled = run(3, "completed", Some("cancelled"));
+        let mut cancelled_after_a_failed_job = cancelled.clone();
+        cancelled_after_a_failed_job.failed_job = true;
+        // A newer push cancelled the run while another job ran, after its
+        // own job had failed.
+        assert_eq!(icon(vec![cancelled_after_a_failed_job.clone()]), "failed");
+        // A plain cancellation says nothing: the run before it decides.
+        assert_eq!(
+            icon(vec![cancelled.clone(), run(2, "completed", Some("failure"))]),
+            "failed"
+        );
+        assert_eq!(
+            icon(vec![cancelled.clone(), run(2, "completed", Some("success"))]),
+            "success"
+        );
+        // A pass after the failure fixes it.
+        assert_eq!(
+            icon(vec![
+                run(4, "completed", Some("success")),
+                cancelled_after_a_failed_job.clone()
+            ]),
+            "success"
+        );
+        let (menu, _) = build(&view(
+            Some(Ok(status(vec![]))),
+            vec![cancelled_after_a_failed_job],
+        ));
+        assert_eq!(labels(&menu["items"])[4], "✗ r — CI failed · 5m ago");
     }
 
     #[test]

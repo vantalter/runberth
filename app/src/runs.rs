@@ -48,20 +48,28 @@ pub fn took(run: &Run) -> Option<i64> {
     Some(epoch(&run.updated_at)? - epoch(run.run_started_at.as_deref()?)?)
 }
 
+/// A run that failed, or one cancelled after one of its jobs had failed:
+/// cancelling the rest does not undo that job's failure.
 pub fn failed(run: &Run) -> bool {
     matches!(
         run.conclusion.as_deref(),
         Some("failure" | "timed_out" | "startup_failure" | "action_required")
-    )
+    ) || (run.cancelled() && run.failed_job)
+}
+
+/// A finished run that says whether the workflow works: it passed or failed.
+/// A cancelled, skipped, or neutral one says neither.
+pub fn decisive(run: &Run) -> bool {
+    !run.active() && (passed(run) || failed(run))
 }
 
 pub fn mark(run: &Run) -> &'static str {
     match (run.status.as_str(), run.conclusion.as_deref()) {
         ("in_progress", _) => "▶",
+        ("completed", _) if failed(run) => "✗",
         ("completed", Some("success")) => "✓",
         ("completed", Some("cancelled")) => "⊘",
         ("completed", Some("skipped" | "neutral" | "stale")) => "–",
-        ("completed", _) if failed(run) => "✗",
         ("completed", _) => "•",
         // queued, waiting, requested, pending
         _ => "◷",
@@ -74,6 +82,7 @@ pub fn outcome(run: &Run) -> String {
         ("in_progress", _) => "running".into(),
         ("completed", Some("success")) => "passed".into(),
         ("completed", Some("failure")) => "failed".into(),
+        ("completed", Some("cancelled")) if run.failed_job => "failed".into(),
         ("completed", Some("cancelled")) => "was cancelled".into(),
         ("completed", Some("timed_out")) => "timed out".into(),
         ("completed", Some("skipped")) => "was skipped".into(),
@@ -143,7 +152,7 @@ fn lane(repo: &str, run: &Run) -> (String, String, String) {
     )
 }
 
-fn passed(run: &Run) -> bool {
+pub fn passed(run: &Run) -> bool {
     run.conclusion.as_deref() == Some("success")
 }
 
@@ -227,6 +236,7 @@ pub mod tests {
             html_url: format!("https://github.com/o/r/actions/runs/{id}"),
             run_started_at: Some("2026-11-16T13:30:42Z".into()),
             updated_at: "2026-11-16T13:34:54Z".into(),
+            failed_job: false,
         }
     }
 
@@ -262,6 +272,22 @@ pub mod tests {
             );
         }
         assert_eq!(short("vantalter/portfolio"), "portfolio");
+    }
+
+    #[test]
+    fn a_run_cancelled_after_a_failed_job_counts_as_failed() {
+        let mut cancelled = run(1, "completed", Some("cancelled"));
+        assert!(!failed(&cancelled) && !decisive(&cancelled));
+        assert_eq!(
+            (mark(&cancelled), outcome(&cancelled).as_str()),
+            ("⊘", "was cancelled")
+        );
+        cancelled.failed_job = true;
+        assert!(failed(&cancelled) && decisive(&cancelled));
+        assert_eq!((mark(&cancelled), outcome(&cancelled).as_str()), ("✗", "failed"));
+        assert!(notice("o/r", &cancelled).failed);
+        assert!(!decisive(&run(2, "in_progress", None)));
+        assert!(!decisive(&run(3, "completed", Some("skipped"))));
     }
 
     #[test]

@@ -41,9 +41,17 @@ pub struct Run {
     pub html_url: String,
     pub run_started_at: Option<String>,
     pub updated_at: String,
+    /// A job failed in this run, though the run itself was cancelled, as when
+    /// a newer push cancels it while another of its jobs still runs. Not
+    /// GitHub's: the app sets it from the run's jobs.
+    #[serde(skip)]
+    pub failed_job: bool,
 }
 
 impl Run {
+    pub fn cancelled(&self) -> bool {
+        self.status == "completed" && self.conclusion.as_deref() == Some("cancelled")
+    }
     pub fn active(&self) -> bool {
         self.status != "completed"
     }
@@ -58,6 +66,15 @@ pub struct Job {
     pub status: String,
     pub conclusion: Option<String>,
     pub runner_name: Option<String>,
+}
+
+impl Job {
+    pub fn failed(&self) -> bool {
+        matches!(
+            self.conclusion.as_deref(),
+            Some("failure" | "timed_out" | "startup_failure")
+        )
+    }
 }
 
 #[derive(Deserialize)]
@@ -275,6 +292,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(jobs.jobs[0].runner_name.as_deref(), Some("runberth-portfolio"));
+        assert!(!run.failed_job && !run.cancelled());
+        let jobs: Jobs = serde_json::from_str(
+            r#"{"jobs":[{"name":"lint","status":"completed","conclusion":"failure","runner_name":"runberth-app"},
+                        {"name":"emulator","status":"completed","conclusion":"cancelled","runner_name":null}]}"#,
+        )
+        .unwrap();
+        assert!(jobs.jobs[0].failed() && !jobs.jobs[1].failed());
     }
 
     /// Reads real runs: RUNBERTH_TEST_GITHUB_TOKEN=... RUNBERTH_TEST_REPO=owner/name
