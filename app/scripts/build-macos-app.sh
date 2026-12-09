@@ -10,7 +10,9 @@
 # every local build the same identity.
 set -eu
 root=$(cd "$(dirname "$0")/../.." && pwd)
-build="$root/target/xcode"
+# Spotlight skips folders named *.noindex, so this intermediate copy of the app
+# does not show up next to the installed one; dist/Runberth.app still does.
+build="$root/target/xcode.noindex"
 app="$root/dist/Runberth.app"
 if [ "${1:-}" = universal ]; then
     set -- ARCHS="arm64 x86_64" ONLY_ACTIVE_ARCH=NO
