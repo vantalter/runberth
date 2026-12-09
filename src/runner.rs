@@ -212,7 +212,14 @@ pub fn install_runtime_dependencies(registry: &Registry) -> Result<()> {
     Ok(())
 }
 
+/// Each runner's temporary directory, on disk beside its runner install.
+pub fn temp_dir(runner_dir: &Path) -> PathBuf {
+    runner_dir.parent().unwrap_or(runner_dir).join("tmp")
+}
+
 pub fn unit_text(repo: &str, user: &str, runner_dir: &Path) -> String {
+    let temp_dir = temp_dir(runner_dir);
+    let temp_dir = temp_dir.display();
     let runner_dir = runner_dir.display();
     // Based on GitHub's actions.runner.service.template, with Runberth's
     // process cleanup settings built in rather than added as a drop-in.
@@ -226,6 +233,12 @@ Wants=network-online.target
 ExecStart={runner_dir}/runsvc.sh
 User={user}
 WorkingDirectory={runner_dir}
+# Ubuntu 26.04 mounts /tmp as a small RAM-backed tmpfs that every runner
+# shares, so one job's leftovers could fill it for all of them. Keep each
+# runner's temporary files on disk in its own home, emptied on every start.
+Environment=TMPDIR={temp_dir}
+ExecStartPre=/usr/bin/rm -rf {temp_dir}
+ExecStartPre=/usr/bin/mkdir -m 0700 {temp_dir}
 KillMode=control-group
 KillSignal=SIGTERM
 TimeoutStopSec=5min
@@ -669,6 +682,20 @@ mod tests {
         for setting in ["KillMode=control-group", "OOMPolicy=stop", "Restart=on-failure"] {
             assert!(lines.contains(setting), "{setting}");
         }
+    }
+
+    #[test]
+    fn unit_keeps_temporary_files_in_the_runner_home() {
+        let entry = RunnerEntry::expected("vantalter/example").unwrap();
+        let text = unit_text(&entry.repo, &entry.user, Path::new(&entry.runner_dir));
+        let temp = format!("{}/tmp", entry.home);
+        assert_eq!(temp_dir(Path::new(&entry.runner_dir)), Path::new(&temp));
+        let lines: Vec<&str> = text.lines().map(str::trim).collect();
+        let position = |line: String| lines.iter().position(|candidate| *candidate == line);
+        let set = position(format!("Environment=TMPDIR={temp}")).expect("TMPDIR");
+        let remove = position(format!("ExecStartPre=/usr/bin/rm -rf {temp}")).expect("rm");
+        let create = position(format!("ExecStartPre=/usr/bin/mkdir -m 0700 {temp}")).expect("mkdir");
+        assert!(set < remove && remove < create);
     }
 
     fn names(list: &[&str]) -> BTreeSet<String> {
