@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.3](https://github.com/vantalter/runberth/compare/v0.3.2...v0.3.3) (2026-12-09)
+
+
+### Bug Fixes
+
+* keep Playwright downloads out of the Runberth host's shared /tmp ([#27](https://github.com/vantalter/runberth/issues/27)) ([82c5f61](https://github.com/vantalter/runberth/commit/82c5f61dd7d727b9b1228e97bf4d8803d2ed834e))
+
 ## [0.3.2](https://github.com/vantalter/runberth/compare/v0.3.1...v0.3.2) (2026-12-03)
 
 
