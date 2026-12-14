@@ -81,7 +81,18 @@ Set `host`, `user`, `port`, and `key` as for `scripts/install-vps.sh`; without `
 
 ## The runberth command
 
-The `runberth` command runs Runberth's commands on the server in the app's settings, over SSH or directly for localhost. It comes with the app, and also on its own, without the tray app, for macOS and Linux on x86_64 or arm64:
+The `runberth` command runs Runberth's commands on the server in the app's settings, over SSH or directly for localhost. It comes with the app or as a standalone CLI for macOS and Linux on x86_64 or arm64.
+
+To build just the CLI with Homebrew, use the Runberth repository as a tap.
+
+```sh
+brew tap vantalter/runberth https://github.com/vantalter/runberth.git
+brew install vantalter/runberth/runberth
+```
+
+Use `brew upgrade vantalter/runberth/runberth` to update the local CLI and `brew uninstall vantalter/runberth/runberth` to remove it. These commands leave the VPS unchanged.
+
+Alternatively, install the prebuilt CLI with the release installer.
 
 ```sh
 curl -fsSL https://github.com/vantalter/runberth/releases/latest/download/install.sh | sh

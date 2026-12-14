@@ -22,15 +22,29 @@ The current target is **Ubuntu 24.04 or 26.04, x64 or arm64, with systemd and cg
 
 ### 1. Set up the host
 
-The quickest way is the `runberth` command for your computer, on macOS or Linux. Install it, point it at the VPS, and set the server up, all without a checkout:
+Install the `runberth` command on your Mac or Linux computer. Choose one installation method.
+
+**Homebrew** uses Rust to build just the CLI from source.
+
+```sh
+brew tap vantalter/runberth https://github.com/vantalter/runberth.git
+brew install vantalter/runberth/runberth
+```
+
+**Prebuilt CLI** — The installer downloads the latest release for your system, checks its SHA-256, and installs it into `/usr/local/bin`.
 
 ```sh
 curl -fsSL https://github.com/vantalter/runberth/releases/latest/download/install.sh | sh
+```
+
+Then point the CLI at your VPS and install the server over SSH.
+
+```sh
 runberth config --host 203.0.113.10 --user ubuntu --key ~/.ssh/vps_ed25519
 runberth install --owner YOUR_GITHUB_ACCOUNT --swap 3
 ```
 
-The installer picks the build for your system, checks its SHA-256, and installs it into `/usr/local/bin`. `runberth install` downloads the matching server release for the VPS's processor and runs the steps below; see the [command's guide](docs/desktop-app.md#the-runberth-command). The [desktop app](docs/desktop-app.md) includes the same command.
+`runberth install` downloads the matching server release for the VPS's processor and runs the steps below. See the [command's guide](docs/desktop-app.md#the-runberth-command). The [desktop app](docs/desktop-app.md) includes the same command.
 
 From a checkout instead, clone Runberth, then write your host config. Copy [config/host.json](config/host.json) to a file of your own, such as `~/runberth-host.json`, and set:
 
@@ -163,6 +177,8 @@ Releases are prepared by [release-please](https://github.com/googleapis/release-
 After each merge to `main`, release-please keeps a release pull request open, titled like `chore(main): release 0.3.0`, that sets the next version under `[workspace.package]` in `Cargo.toml` and in `Cargo.lock`, and adds the changes to `CHANGELOG.md`. While Runberth is below 1.0, `feat:` and breaking changes raise the minor version (0.2.5 to 0.3.0), and `fix:` and `perf:` the patch version (0.2.5 to 0.2.6). Other types start no release.
 
 To release, merge the release pull request. release-please tags the merge and creates a draft release with the changelog; the release workflow then tests and builds the server binaries for x86_64 and arm64, the `runberth` command and its installer, the macOS app, and the Linux tray app's packages, attaches them with their checksums, puts [.github/release-notes.md](.github/release-notes.md), a guide to which file to download, above the changelog, and publishes the release. Until then it stays a draft, so the app's updates and `install.sh` never find a release without its files. If the build fails, fix the cause and re-run the failed jobs from the Actions tab; the draft waits.
+
+After a stable release is published, update `tag` and `revision` together in [Formula/runberth.rb](Formula/runberth.rb). Use the full commit ID from `git rev-parse 'vX.Y.Z^{commit}'`. Keep the formula on the previous release until the matching server downloads are available.
 
 The release pull request is opened with the workflow's own token, so CI does not run on it; it changes only the version and the changelog. Two repository settings are needed: **Settings → Actions → General → Allow GitHub Actions to create and approve pull requests**, and, under **Settings → General → Pull Requests**, squash merging with **Default to pull request title**.
 
