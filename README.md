@@ -28,7 +28,7 @@ Install the `runberth` command on your Mac or Linux computer. Choose one install
 
 ```sh
 brew tap vantalter/runberth https://github.com/vantalter/runberth.git
-brew install vantalter/runberth/runberth
+brew install vantalter/runberth/runberth-cli
 ```
 
 **Prebuilt CLI** — The installer downloads the latest release for your system, checks its SHA-256, and installs it into `/usr/local/bin`.
@@ -178,7 +178,7 @@ After each merge to `main`, release-please keeps a release pull request open, ti
 
 To release, merge the release pull request. release-please tags the merge and creates a draft release with the changelog; the release workflow then tests and builds the server binaries for x86_64 and arm64, the `runberth` command and its installer, the macOS app, and the Linux tray app's packages, attaches them with their checksums, puts [.github/release-notes.md](.github/release-notes.md), a guide to which file to download, above the changelog, and publishes the release. Until then it stays a draft, so the app's updates and `install.sh` never find a release without its files. If the build fails, fix the cause and re-run the failed jobs from the Actions tab; the draft waits.
 
-After a stable release is published, update `tag` and `revision` together in [Formula/runberth.rb](Formula/runberth.rb). Use the full commit ID from `git rev-parse 'vX.Y.Z^{commit}'`. Keep the formula on the previous release until the matching server downloads are available.
+After a stable release is published, update `tag` and `revision` together in [Formula/runberth-cli.rb](Formula/runberth-cli.rb). Use the full commit ID from `git rev-parse 'vX.Y.Z^{commit}'`. Keep the formula on the previous release until the matching server downloads are available.
 
 The release pull request is opened with the workflow's own token, so CI does not run on it; it changes only the version and the changelog. Two repository settings are needed: **Settings → Actions → General → Allow GitHub Actions to create and approve pull requests**, and, under **Settings → General → Pull Requests**, squash merging with **Default to pull request title**.
 

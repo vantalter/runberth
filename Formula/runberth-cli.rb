@@ -1,4 +1,4 @@
-class Runberth < Formula
+class RunberthCli < Formula
   desc "Manage self-hosted GitHub Actions runners over SSH"
   homepage "https://github.com/vantalter/runberth"
   url "https://github.com/vantalter/runberth.git",

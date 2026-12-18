@@ -87,10 +87,10 @@ To build just the CLI with Homebrew, use the Runberth repository as a tap.
 
 ```sh
 brew tap vantalter/runberth https://github.com/vantalter/runberth.git
-brew install vantalter/runberth/runberth
+brew install vantalter/runberth/runberth-cli
 ```
 
-Use `brew upgrade vantalter/runberth/runberth` to update the local CLI and `brew uninstall vantalter/runberth/runberth` to remove it. These commands leave the VPS unchanged.
+Use `brew upgrade vantalter/runberth/runberth-cli` to update the local CLI and `brew uninstall vantalter/runberth/runberth-cli` to remove it. These commands leave the VPS unchanged.
 
 Alternatively, install the prebuilt CLI with the release installer.
 
