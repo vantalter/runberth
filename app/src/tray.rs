@@ -1363,8 +1363,25 @@ fn token_check() -> serde_json::Value {
     } else {
         return json!({"token_stored": false, "token_state": "No token stored", "token_ok": true});
     };
-    let (state, ok) = match token::read(&config).and_then(|token| github::GitHub::new(token).login()) {
-        Ok(login) => (format!("{source} · GitHub account {login}"), true),
+    let mut warning = false;
+    let checked = token::read(&config).map(github::GitHub::new);
+    let (state, ok) = match checked
+        .as_ref()
+        .map_err(Clone::clone)
+        .and_then(github::GitHub::login)
+    {
+        Ok(login) => {
+            let expires = checked.as_ref().ok().and_then(github::GitHub::token_expires);
+            let expiry = match (menu::token_expiry(expires, runs::now()), expires) {
+                (Some(soon), _) => {
+                    warning = true;
+                    format!(" · {soon}")
+                }
+                (None, Some(expires)) => format!(" · expires {}", runs::date(expires)),
+                (None, None) => String::new(),
+            };
+            (format!("{source} · GitHub account {login}{expiry}"), true)
+        }
         Err(error) if error == github::REJECTED => {
             let which = if config.github_token_command.is_some() {
                 "the command's"
@@ -1378,7 +1395,7 @@ fn token_check() -> serde_json::Value {
         }
         Err(error) => (format!("{source} · {error}"), false),
     };
-    json!({"token_stored": stored, "token_state": state, "token_ok": ok})
+    json!({"token_stored": stored, "token_state": state, "token_ok": ok, "token_warning": warning})
 }
 
 /// Asks the server for its status with the saved settings.
@@ -1630,12 +1647,37 @@ struct Poller {
     /// Whether the rejected token was already announced, so it is announced
     /// once until a token works again.
     rejection_announced: bool,
+    /// The token expiry last announced, and whether that was its last day,
+    /// so each of the two warnings is sent once for each expiry date.
+    expiry_announced: Option<(i64, bool)>,
     /// When the repositories' manifests were last compared with the server's.
     manifests_checked: Option<Instant>,
     sync_server: Option<config::Server>,
     /// In-flight manifests for sync_server; completed work is confirmed by
     /// the server's next reported manifest SHA, never a permanent local cache.
     synced: HashMap<String, String>,
+}
+
+/// What to do about a token that expires soon.
+const TOKEN_RENEWAL: &str = if cfg!(target_os = "macos") {
+    "Regenerate it on GitHub and save the new value in Settings > GitHub, or job results stop."
+} else {
+    "Regenerate it on GitHub and store the new value with secret-tool, or job results stop."
+};
+
+/// The notification for a token that expires soon: once as its last week
+/// starts, and once more on its last day. `announced` remembers what was
+/// sent for which expiry date; a renewed token has another.
+fn expiry_notice(expires: Option<i64>, now: i64, announced: &mut Option<(i64, bool)>) -> Option<String> {
+    let expires = expires?;
+    let expiry = menu::token_expiry(Some(expires), now)?;
+    let last_day = expires - now <= 86_400;
+    let sent = match *announced {
+        Some((date, was_last_day)) if date == expires => last_day && !was_last_day,
+        _ => true,
+    };
+    *announced = Some((expires, last_day));
+    sent.then(|| format!("Runberth's GitHub token {expiry}"))
 }
 
 /// How to replace a token GitHub rejects, where this platform keeps it.
@@ -1849,6 +1891,15 @@ impl Poller {
         if github.is_some() {
             self.rejection_announced = rejected;
         }
+        let expires = github.as_ref().and_then(github::GitHub::token_expires);
+        if let Some(notice) = expiry_notice(expires, runs::now(), &mut self.expiry_announced) {
+            announce(
+                News::Problem,
+                &notice,
+                TOKEN_RENEWAL,
+                "https://github.com/settings/personal-access-tokens",
+            );
+        }
 
         let sparkle = SPARKLE.load(Ordering::Relaxed);
         let due = self
@@ -1866,6 +1917,7 @@ impl Poller {
             repos,
             errors,
             token_error,
+            token_expires: github.as_ref().and_then(github::GitHub::token_expires),
             login: LOGIN.load(Ordering::Relaxed),
             sparkle,
             update: self.update.clone(),
@@ -1890,6 +1942,7 @@ fn poll(receiver: Receiver<Wake>) {
         check_updates: false,
         candidates: None,
         rejection_announced: false,
+        expiry_announced: None,
         manifests_checked: None,
         sync_server: None,
         synced: HashMap::new(),
@@ -2025,6 +2078,30 @@ pub extern "C" fn runberth_app_main() -> c_int {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_expiring_token_is_announced_once_a_week_before_and_once_on_its_last_day() {
+        let day = 86_400;
+        let expires = 100 * day;
+        let mut announced = None;
+        let mut notice = |now| expiry_notice(Some(expires), now, &mut announced);
+        assert_eq!(notice(expires - 9 * day), None);
+        assert_eq!(
+            notice(expires - 6 * day).as_deref(),
+            Some("Runberth's GitHub token expires in 6 days")
+        );
+        assert_eq!(notice(expires - 5 * day), None);
+        assert_eq!(
+            notice(expires - 20 * 3600).as_deref(),
+            Some("Runberth's GitHub token expires in 20 hours")
+        );
+        assert_eq!(notice(expires - 3600), None);
+        // A renewed token has a new date, announced afresh in its own last week.
+        let renewed = expires + 30 * day;
+        assert_eq!(expiry_notice(Some(renewed), expires - 3600, &mut announced), None);
+        assert!(expiry_notice(Some(renewed), renewed - 2 * day, &mut announced).is_some());
+        assert_eq!(expiry_notice(None, renewed - day, &mut announced), None);
+    }
+
     use super::*;
 
     #[test]
@@ -2102,6 +2179,7 @@ mod tests {
             check_updates: false,
             candidates: None,
             rejection_announced: false,
+            expiry_announced: None,
             manifests_checked: None,
             sync_server: None,
             synced: HashMap::new(),
