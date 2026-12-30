@@ -102,6 +102,24 @@ pub struct GitHub {
     expires: std::sync::Mutex<Option<i64>>,
 }
 
+/// Seconds since the Unix epoch for a GitHub timestamp such as
+/// "2026-11-16T13:30:42Z".
+pub fn epoch(timestamp: &str) -> Option<i64> {
+    let (date, time) = timestamp.strip_suffix('Z')?.split_once('T')?;
+    let mut date = date.split('-').map(str::parse::<i64>);
+    let (year, month, day) = (date.next()?.ok()?, date.next()?.ok()?, date.next()?.ok()?);
+    let mut time = time.split(':').map(str::parse::<i64>);
+    let (hour, minute, second) = (time.next()?.ok()?, time.next()?.ok()?, time.next()?.ok()?);
+    // Days from civil, Howard Hinnant's algorithm.
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let year_of_era = year - era * 400;
+    let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let days = era * 146_097 + day_of_era - 719_468;
+    Some(days * 86_400 + hour * 3600 + minute * 60 + second)
+}
+
 /// The time in GitHub's `github-authentication-token-expiration` header,
 /// such as "2027-01-14 10:00:00 UTC", as seconds since the Unix epoch.
 pub fn expiration(header: &str) -> Option<i64> {
@@ -110,7 +128,7 @@ pub fn expiration(header: &str) -> Option<i64> {
     if !matches!(parts.next(), None | Some("UTC" | "+0000" | "Z")) {
         return None;
     }
-    crate::runs::epoch(&format!("{date}T{time}Z"))
+    epoch(&format!("{date}T{time}Z"))
 }
 
 impl GitHub {
@@ -293,7 +311,7 @@ mod tests {
     #[test]
     fn token_expiry_headers_are_read_in_utc() {
         use super::expiration;
-        let expires = crate::runs::epoch("2027-01-14T10:00:00Z");
+        let expires = epoch("2027-01-14T10:00:00Z");
         assert_eq!(expiration("2027-01-14 10:00:00 UTC"), expires);
         assert_eq!(expiration("2027-01-14 10:00:00 +0000"), expires);
         assert_eq!(expiration("2027-01-14 10:00:00"), expires);

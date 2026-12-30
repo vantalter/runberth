@@ -5,23 +5,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::github::Run;
 
-/// Seconds since the Unix epoch for a GitHub timestamp such as
-/// "2026-11-16T13:30:42Z".
-pub fn epoch(timestamp: &str) -> Option<i64> {
-    let (date, time) = timestamp.strip_suffix('Z')?.split_once('T')?;
-    let mut date = date.split('-').map(str::parse::<i64>);
-    let (year, month, day) = (date.next()?.ok()?, date.next()?.ok()?, date.next()?.ok()?);
-    let mut time = time.split(':').map(str::parse::<i64>);
-    let (hour, minute, second) = (time.next()?.ok()?, time.next()?.ok()?, time.next()?.ok()?);
-    // Days from civil, Howard Hinnant's algorithm.
-    let year = if month <= 2 { year - 1 } else { year };
-    let era = year.div_euclid(400);
-    let year_of_era = year - era * 400;
-    let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
-    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    let days = era * 146_097 + day_of_era - 719_468;
-    Some(days * 86_400 + hour * 3600 + minute * 60 + second)
-}
+pub use crate::github::epoch;
 
 /// A date such as "14 Jan 2027", in UTC, for seconds since the Unix epoch.
 pub fn date(epoch: i64) -> String {
