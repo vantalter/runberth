@@ -57,6 +57,8 @@ pub struct View {
     pub errors: Vec<String>,
     /// Why job results cannot be read: no token, or one GitHub rejects.
     pub token_error: Option<String>,
+    /// When the token expires, as GitHub says: seconds since the Unix epoch.
+    pub token_expires: Option<i64>,
     /// 1 on, 0 off, 2 awaiting approval, -1 unsupported.
     pub login: i32,
     /// Sparkle handles updates in the macOS app.
@@ -267,6 +269,26 @@ fn connect_item(builder: &mut Builder, view: &View) -> Value {
     builder.submenu("Connect Repository", items)
 }
 
+/// How long before a token expires the app says so.
+pub const TOKEN_WARNING: i64 = 7 * 86_400;
+
+/// "expires in 3 days", "expires in 5 hours": only within the last week
+/// before the token expires, as there is nothing to do before then. An
+/// expired token is GitHub's to report, as a rejected one.
+pub fn token_expiry(expires: Option<i64>, now: i64) -> Option<String> {
+    let left = expires? - now;
+    if left <= 0 || left > TOKEN_WARNING {
+        return None;
+    }
+    Some(match left {
+        0..3600 => "expires in less than an hour".to_owned(),
+        3600..7200 => "expires in 1 hour".to_owned(),
+        7200..86_400 => format!("expires in {} hours", left / 3600),
+        86_400..172_800 => "expires in 1 day".to_owned(),
+        _ => format!("expires in {} days", left / 86_400),
+    })
+}
+
 /// "CI · running 9m" or "CI passed · 5m ago".
 fn run_label_short(run: &Run, now: i64) -> String {
     if run.active() {
@@ -413,6 +435,21 @@ pub fn build(view: &View) -> (Value, HashMap<u32, Action>) {
     }
     for error in view.token_error.iter().chain(&view.errors) {
         items.push(builder.info(error.clone()));
+    }
+    if view.token_error.is_none() {
+        if let Some(expiry) = token_expiry(view.token_expires, view.now) {
+            // macOS renews it in Settings > GitHub; Linux in the Secret Service.
+            items.push(if SETTINGS_WINDOW {
+                builder.item(
+                    format!("GitHub token {expiry} — renew it in Settings…"),
+                    Action::Settings,
+                )
+            } else {
+                builder.info(format!(
+                    "GitHub token {expiry} — store a new one with secret-tool"
+                ))
+            });
+        }
     }
     // A server without Runberth has no repositories section, not even an
     // empty one.
@@ -606,6 +643,7 @@ mod tests {
             }],
             errors: vec![],
             token_error: None,
+            token_expires: None,
             login: 0,
             sparkle: false,
             update: updates::Status::Idle,
@@ -903,6 +941,48 @@ mod tests {
             vec![cancelled_after_a_failed_job],
         ));
         assert_eq!(labels(&menu["items"])[4], "✗ r — CI failed · 5m ago");
+    }
+
+    #[test]
+    fn a_token_is_said_to_expire_only_in_its_last_week() {
+        let now = 1_000_000;
+        let soon = |left: i64| token_expiry(Some(now + left), now);
+        assert_eq!(soon(8 * 86_400), None);
+        assert_eq!(soon(7 * 86_400).as_deref(), Some("expires in 7 days"));
+        assert_eq!(soon(36 * 3600).as_deref(), Some("expires in 1 day"));
+        assert_eq!(soon(5 * 3600 + 59).as_deref(), Some("expires in 5 hours"));
+        assert_eq!(soon(3600).as_deref(), Some("expires in 1 hour"));
+        assert_eq!(soon(30 * 60).as_deref(), Some("expires in less than an hour"));
+        // Expired is GitHub's to say, as a rejected token.
+        assert_eq!(soon(0), None);
+        assert_eq!(token_expiry(None, now), None);
+
+        let mut expiring = view(
+            Some(Ok(status(vec![]))),
+            vec![run(1, "completed", Some("success"))],
+        );
+        expiring.token_expires = Some(expiring.now + 3 * 86_400);
+        let (menu, actions) = build(&expiring);
+        // macOS links to Settings > GitHub; Linux keeps the token in the
+        // Secret Service, so the line says how to store a new one there.
+        if SETTINGS_WINDOW {
+            let line = find(
+                &menu["items"],
+                "GitHub token expires in 3 days — renew it in Settings…",
+            );
+            assert_eq!(actions[&(line["id"].as_u64().unwrap() as u32)], Action::Settings);
+        } else {
+            find(
+                &menu["items"],
+                "GitHub token expires in 3 days — store a new one with secret-tool",
+            );
+        }
+        // It works until then: the icon still reports the runs.
+        assert_eq!(menu["icon"], "success");
+        // A rejected token says so instead.
+        expiring.token_error = Some("GitHub rejected the token — replace it in Settings…".into());
+        let labels = labels(&build(&expiring).0["items"]);
+        assert!(!labels.iter().any(|label| label.contains("expires")));
     }
 
     #[test]

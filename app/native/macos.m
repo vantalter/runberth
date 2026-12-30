@@ -2363,8 +2363,12 @@ static NSString *shellQuoted(NSString *path) {
         self.savingToken = NO;
         [self showStoredToken:[state[@"token_stored"] boolValue]];
     }
-    if (state[@"token_state"])
+    if (state[@"token_state"]) {
         setStatus(self.tokenState, state[@"token_state"], [state[@"token_ok"] boolValue]);
+        // A token that expires within the week still works: amber, not red.
+        if ([state[@"token_warning"] boolValue])
+            self.tokenState.textColor = warningColor();
+    }
     if (state[@"login"]) {
         int login = [state[@"login"] intValue];
         self.loginBox.enabled = login >= 0;

@@ -97,6 +97,38 @@ pub struct GitHub {
     agent: ureq::Agent,
     token: String,
     api: String,
+    /// When the token expires, as GitHub said on its last answer: seconds
+    /// since the Unix epoch. None for a token without an expiry date.
+    expires: std::sync::Mutex<Option<i64>>,
+}
+
+/// Seconds since the Unix epoch for a GitHub timestamp such as
+/// "2026-11-16T13:30:42Z".
+pub fn epoch(timestamp: &str) -> Option<i64> {
+    let (date, time) = timestamp.strip_suffix('Z')?.split_once('T')?;
+    let mut date = date.split('-').map(str::parse::<i64>);
+    let (year, month, day) = (date.next()?.ok()?, date.next()?.ok()?, date.next()?.ok()?);
+    let mut time = time.split(':').map(str::parse::<i64>);
+    let (hour, minute, second) = (time.next()?.ok()?, time.next()?.ok()?, time.next()?.ok()?);
+    // Days from civil, Howard Hinnant's algorithm.
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let year_of_era = year - era * 400;
+    let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let days = era * 146_097 + day_of_era - 719_468;
+    Some(days * 86_400 + hour * 3600 + minute * 60 + second)
+}
+
+/// The time in GitHub's `github-authentication-token-expiration` header,
+/// such as "2027-01-14 10:00:00 UTC", as seconds since the Unix epoch.
+pub fn expiration(header: &str) -> Option<i64> {
+    let mut parts = header.split_whitespace();
+    let (date, time) = (parts.next()?, parts.next()?);
+    if !matches!(parts.next(), None | Some("UTC" | "+0000" | "Z")) {
+        return None;
+    }
+    epoch(&format!("{date}T{time}Z"))
 }
 
 impl GitHub {
@@ -113,6 +145,7 @@ impl GitHub {
             agent,
             token,
             api: api(),
+            expires: std::sync::Mutex::new(None),
         }
     }
 
@@ -124,8 +157,22 @@ impl GitHub {
             .set("X-GitHub-Api-Version", "2022-11-28")
     }
 
+    /// When the token expires, from GitHub's latest answer, or None.
+    pub fn token_expires(&self) -> Option<i64> {
+        self.expires.lock().ok().and_then(|expires| *expires)
+    }
+
     fn get(&self, path: &str) -> Result<ureq::Response, String> {
-        self.request(path).call().map_err(|error| match error {
+        let response = self.request(path).call();
+        if let Ok(response) = &response {
+            let expires = response
+                .header("github-authentication-token-expiration")
+                .and_then(expiration);
+            if let Ok(mut current) = self.expires.lock() {
+                *current = expires;
+            }
+        }
+        response.map_err(|error| match error {
             ureq::Error::Status(401, _) => REJECTED.to_owned(),
             ureq::Error::Status(403 | 404, _) => {
                 "The GitHub token cannot read this repository's Actions".to_owned()
@@ -262,13 +309,24 @@ fn private_repository_pages(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn token_expiry_headers_are_read_in_utc() {
+        use super::expiration;
+        let expires = epoch("2027-01-14T10:00:00Z");
+        assert_eq!(expiration("2027-01-14 10:00:00 UTC"), expires);
+        assert_eq!(expiration("2027-01-14 10:00:00 +0000"), expires);
+        assert_eq!(expiration("2027-01-14 10:00:00"), expires);
+        assert_eq!(expiration("2027-01-14 10:00:00 -0500"), None);
+        assert_eq!(expiration("never"), None);
+    }
+
+    #[test]
     fn a_renamed_repository_is_read_with_the_token_after_its_redirect() {
         use std::io::{BufRead, BufReader, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let replies = [
             "HTTP/1.1 301 Moved Permanently\r\nLocation: /repositories/9/actions/runs?per_page=8\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 20\r\nConnection: close\r\n\r\n{\"workflow_runs\":[]}",
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\ngithub-authentication-token-expiration: 2027-01-14 10:00:00 UTC\r\nContent-Length: 20\r\nConnection: close\r\n\r\n{\"workflow_runs\":[]}",
         ];
         let server = std::thread::spawn(move || {
             let mut seen = Vec::new();
@@ -295,7 +353,12 @@ mod tests {
             api: base,
             ..super::GitHub::new("secret".into())
         };
+        assert_eq!(github.token_expires(), None);
         assert_eq!(github.runs("o/old"), Ok(vec![]));
+        assert_eq!(
+            github.token_expires(),
+            super::expiration("2027-01-14 10:00:00 UTC")
+        );
         assert_eq!(
             server.join().unwrap(),
             [
