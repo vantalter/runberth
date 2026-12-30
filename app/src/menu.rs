@@ -963,11 +963,20 @@ mod tests {
         );
         expiring.token_expires = Some(expiring.now + 3 * 86_400);
         let (menu, actions) = build(&expiring);
-        let line = find(
-            &menu["items"],
-            "GitHub token expires in 3 days — renew it in Settings…",
-        );
-        assert_eq!(actions[&(line["id"].as_u64().unwrap() as u32)], Action::Settings);
+        // macOS links to Settings > GitHub; Linux keeps the token in the
+        // Secret Service, so the line says how to store a new one there.
+        if SETTINGS_WINDOW {
+            let line = find(
+                &menu["items"],
+                "GitHub token expires in 3 days — renew it in Settings…",
+            );
+            assert_eq!(actions[&(line["id"].as_u64().unwrap() as u32)], Action::Settings);
+        } else {
+            find(
+                &menu["items"],
+                "GitHub token expires in 3 days — store a new one with secret-tool",
+            );
+        }
         // It works until then: the icon still reports the runs.
         assert_eq!(menu["icon"], "success");
         // A rejected token says so instead.
