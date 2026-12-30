@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.0](https://github.com/vantalter/runberth/compare/v0.3.3...v0.4.0) (2026-12-30)
+
+
+### Features
+
+* warn before the GitHub token expires ([#29](https://github.com/vantalter/runberth/issues/29)) ([249a635](https://github.com/vantalter/runberth/commit/249a63599ab17b325e190821fcf35177b435bfcb))
+
 ## [0.3.3](https://github.com/vantalter/runberth/compare/v0.3.2...v0.3.3) (2026-12-09)
 
 
